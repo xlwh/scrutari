@@ -8,7 +8,7 @@
 
 - [x] iresearch 源码研究完成（index/formats/search/analysis 四份报告）
 - [x] 关键决策已确认：核心自研 + 成熟 crate；自建基准；分析器全量对齐 + jieba；核心库 + easy SDK 对等
-- [ ] 工程脚手架（M0）
+- [x] 工程脚手架（M0，commit e477b86）
 
 ## 里程碑
 
@@ -72,15 +72,15 @@
   - 修复记录（真 bug）：cleaner 首轮 commit 删除刚 flush 段文件（补 meta_guards）；reader/writer FileRefs 不共享导致独立 reader 文件被删（open_with_refs）；commit 在 doc 中途封存段导致写线程 panic（仅在 doc 边界封存）；SegmentReader::stored 改内部 Mutex（Arc 共享安全）
   - 设计简化（已文档化）：commit 不做 tick 边界的段内切分（iresearch FlushSegment.docs_begin/end 等价物），进行中 doc 留到下轮 commit——swap 语义下删除遮蔽按逐 doc tick 判定天然正确；段内切分并入 M5 合并器优化
 
-### M4 查询引擎与打分 ⏳ 进行中（2026-12-10；M4a ✅ → M4b 多词/短语 → M4c WAND+fastfields）
+### M4 查询引擎与打分 ✅ 完成（M4a 核心 → M4b 多词/短语 → M4c WAND，commits 5a064d9/7156b47/a59ebbb）
 - [x] **M4a**：doc_iterator trait（advance/seek/freq/positions/offsets/score/size_hint）+ TermLeaf（live 过滤 + seek 复用底层定位）/AllIterator/EmptyIterator；Conjunction（cost 排序 lead + converge）/Disjunction（最小堆）/MinMatch/Exclusion/Boost
 - [x] **M4a**：BM25（Lucene 同形 idf=`ln(1+(N-n+0.5)/(n+0.5))`，k1=1.2 b=0.75，norm 字节=量化长度）/TFIDF/None；stats（docs_with_field/total_term_freq 进 FieldMeta+段自述 meta，IndexReader 用段自述 fields）
 - [x] **M4a**：search() 入口（per-segment 执行 + TopK 归并，score 降序）；prepare 校验
 - [x] **M4a 验收**：golden 5/5（term 结果集+分数序、And/Or/Not vs brute-force、删除文档排除、缺失 term/field、BM25 测试内独立重算 |diff|<1e-4）；clippy 0；全量回归绿
 - [x] **M4b**：prefix（自实现 PrefixAutomaton）/wildcard（NFA 位集状态机, u64 激活位集 + epsilon 闭包）/fuzzy（levenshtein_automata DFA→fst::Automaton）/range（fst ge/gt/le/lt）/granular_range（zvfloat 字节）迭代器；phrase（PhraseIterator: lead 位置 + followers seek 对齐, phrase_freq=匹配起始数）；terms（Or 语义）/min_match
 - [x] **M4b 验收**：golden 4/4 vs brute-force（prefix/wildcard/fuzzy/range+granular/phrase/terms/min_match 全一致）；clippy 0；全量绿（88+8+5+4+3）
-- [ ] column_existence → 移至 M5（需 per-field 存在性列，随 docvalues 落地）
-- [ ] ngram_similarity → 移至 M5（MinMatch(ngram terms) 组合，随合并/清理批次落地）
+- [x] column_existence → 移至 M5（已完成：M5b，commit 26125fc）
+- [x] ngram_similarity → 移至 M5（已完成：M5d，commit 2765aca）
 - [x] **M4c**：WAND（经典 pivot：**前缀和**累加 UB=idf×(k1+1)，pivot 之前 doc 分数 < θ 的安全跳过保证）+ TopK 最小堆（θ=第 k 名分数，平局保留 doc 小者与 sort+truncate 一致）；`SearchOptions.use_wand` 分派（仅 Or-of-terms + BM25；TfIdf 无安全上界回退普通路径）；block-max 细化随 skip norm 界并入 M7
 - [x] fastfields（packed ints 数值 doc values）→ **范围调整：移至 M5**（与 column_existence 存在性列同批实现，消费方为 range 加速与 M6 SDK；设计文档 D6 不变）
 - [x] **M4c 验收**：WAND 开/关一致性 golden（4 查询 × 5 个 k 值 × segment/doc/分数全等）+ 全量回归绿
@@ -103,7 +103,7 @@
 - [x] **M5d**：ngram_similarity：`Query::NgramSimilarity{field,text,min_gram,max_gram,threshold}`；查询文本经 NgramStream（UTF-8 字符粒度、无 marker）→ **distinct** ngram 集合 → 委派 `MinMatch(Term(field,g), min_match=ceil(threshold×distinct))`（|query∩doc|/|query| ≥ threshold ⟺ count ≥ ceil(th×N)，整数计数下等价）；prepare 校验（min_gram≥1、≤max_gram、threshold∈(0,1]、text 为合法非空 UTF-8）
 - **M5d 验收证据（2026-12-10）**：search_m5 7/7（ngram 相似度 vs brute-force 对拍 × 4 个阈值 [0.3,0.5,0.8,1.0] 全等 + 参数校验拒绝 + 无字段空结果）；全量 `cargo test --workspace --all-features` = 96+4+10+6+4+7+3 全绿；clippy -D warnings = 0；fmt 通过
 - [x] **M5 里程碑验收**：M5a+M5b+M5c+M5d 全部验收三件套绿；删除后合并正确性 + 12 轮写删合压 IO 稳定性（真实 FS 无泄漏）达成 M5 验收目标
-- [ ] 验收：删除后合并正确性（live doc 连续、term/doc/stored/norms 全对）+ 多轮写删合压 IO 稳定性（无文件泄漏）+ fastfield/existence roundtrip + 全量回归三件套
+- [x] 验收：删除后合并正确性 + 多轮写删合压 IO 稳定性 + fastfield/existence roundtrip + 全量回归三件套（证据见上方 M5 里程碑验收与 M5a-d 各验收条目）
 
 ### M6 高层 SDK（scrutari-easy）+ nested
 - [x] **M6a**：Schema（`FieldType` 7 类 + `AnalyzerKind`{Standard/Raw/Ngram/Jieba} + SchemaBuilder 链式；→ FieldFeatures 映射如计划）+ EasyIndex（IndexWriter 封装 + open 时 declare_field）+ Document builder（typed text/stored/number/float/double/boolean）+ EasyWriter（add_document 按 schema 分派编码 + **replace = 同事务 remove+add（iresearch tick 语义）** + remove + commit；值类型/schema 不匹配拒绝；jieba 需 `chinese` feature（easy crate 转发 `scrutari/chinese`））
