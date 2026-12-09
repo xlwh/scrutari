@@ -22,6 +22,10 @@ pub enum ScrutariError {
     #[error("corrupted file {path:?}: {msg}")]
     Corrupted { path: PathBuf, msg: &'static str },
 
+    /// 数据损坏（动态描述，用于序列化/解析错误）。
+    #[error("corrupted data: {0}")]
+    CorruptedMsg(String),
+
     /// 目标文件不存在。
     #[error("file not found: {0:?}")]
     NotFound(PathBuf),
@@ -50,5 +54,10 @@ impl ScrutariError {
             path: path.into(),
             msg,
         }
+    }
+
+    /// 构造动态消息的损坏错误。
+    pub fn corrupted_msg(msg: impl Into<String>) -> Self {
+        ScrutariError::CorruptedMsg(msg.into())
     }
 }

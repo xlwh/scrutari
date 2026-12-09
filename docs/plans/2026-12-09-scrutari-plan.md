@@ -41,13 +41,21 @@
   - 差异文档：docs/analysis-diff.md（UAX#29 vs ICU locale 词典、Turkish case、pipeline 近似项等 6 条）
 
 ### M2 段格式 v1：单段读写闭环（性能关键验证点）
-- [ ] 内存 invert：DocBuffer（HashMap<term, PostingBuf>）→ flush 单遍编码
-- [ ] term dictionary：分块 + 前缀压缩 + fst 块索引（seek_ge / automaton）
-- [ ] postings .doc/.pos/.pay：128 块 delta + stream-vbyte、freq==1 隐式位、skip（固定 stride + block_max）
-- [ ] stored fields（zstd 分块帧）、fastfields（packed ints + norms 列）、docs_mask（roaring）
-- [ ] SegmentWriter / SegmentReader / term iterator（seek_ge）
-- [ ] **编码微基准前置验证**：stream-vbyte vs bitpacking vs varint，确定 D3 最终方案（写入设计文档 §4）
+- [x] 内存 invert：DocBuffer（HashMap<term, PostingBuf>）→ flush 单遍编码
+- [x] term dictionary：分块 + 前缀压缩（flush 时统一算公共前缀）+ fst 块索引（seek_ge / 后续 automaton）
+- [x] postings .doc/.pos/.pay：128 块 delta、freq==1 隐式位、skip（固定 stride + last_doc/doc_off/pos_off/pay_off/max_freq 32B 条目）+ 全部文件头尾 crc32c；**编码按 D3 定案：全块 bitpacking(sorted delta) + 尾块/pos/pay varint（stream-vbyte 弃用于 postings，保留为参考 codec）**
+- [x] stored fields（zstd 分块帧 32 docs/块）、norms 列（u8/doc）
+- [x] fastfields（packed ints 数值 doc values）→ **范围调整：移至 M4**（首个消费方 range query 同步落地，避免无消费方死代码；设计文档 D6 不变）
+- [x] docs_mask（roaring）→ **范围调整：写侧移至 M3**（删除语义组成部分；读侧挂载已实现）
+- [x] SegmentWriter / SegmentReader / term iterator（fst range seek_ge）
+- [x] **编码微基准前置验证**：D3 定案完成 → docs/bench/m2-codec.md（设计文档 §4/D3 已同步）
 - 验收：随机语料（proptest）写→读 roundtrip 精确断言 term/freq/pos/offset；reopen 一致；微基准数据进 docs/bench/m2-codec.md
+- **M2 验收证据（2026-12-10）**：
+  - `cargo test --workspace --all-features` → 87 单测 + 3 集成全绿（proptest roundtrip 48 cases term/freq/pos/offset 精确断言、多块 skip seek 与顺序扫一致性（400 docs / seek×15 目标点）、FsDirectory reopen 一致）
+  - `cargo clippy --workspace --all-features --all-targets -- -D warnings` → exit 0；`cargo fmt --all -- --check` → 通过
+  - 微基准（release，aarch64）：bitpacking enc 0.10-0.11 / dec 0.25-0.29 ns/val（dense 3.06 bits/val）全面胜出；varint 0.50-0.87 / 0.73-1.13；stream-vbyte(Scalar) 0.78-1.06 / 1.45-1.78 垫底 → D3 定案（docs/bench/m2-codec.md）
+  - 环境坑：本沙箱对 `cargo run` 直接运行的业务二进制确定性 SIGKILL（137），测试二进制稳定 → 基准以 `#[ignore]` 测试承载（`cargo test --release -p scrutari-bench -- --ignored --nocapture`）
+  - 修复记录（真 bug）：pos_bounds 语义为起始下标；pos/pay 解码 per-doc restart 缺失；skip_start delta 非单调 → zigzag；skip entry 补 pay_off；块索引统一 count-last；PostingBuf Default 哨兵；TermIter 重复发射；terms 前缀压缩改 flush 时统一计算；fmt 后 header_len 偏移 12→10（编译期即拦截）
 
 ### M3 IndexWriter：并发写入与 MVCC
 - [ ] WriterBatch / SegmentCtx / per-thread batch；tick 单调 + tick 边界部分提交

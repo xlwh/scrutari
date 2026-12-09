@@ -19,6 +19,8 @@ roaring = "0.10"
 stream-vbyte = "0.3"
 bitpacking = "0.9"
 memmap2 = "0.9"
+zstd = "0.13"
+fst = "0.4"
 
 # 分析器
 unicode-segmentation = "1.12"

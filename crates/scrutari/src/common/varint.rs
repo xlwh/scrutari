@@ -96,6 +96,28 @@ pub fn zigzag_encode(v: i64) -> u64 {
     ((v << 1) ^ (v >> 63)) as u64
 }
 
+/// `u32` 数组的 varint 切片编码（无 delta，追加到 `out`）。
+pub fn encode_var_u32_slice(vals: &[u32], out: &mut Vec<u8>) {
+    out.reserve(vals.len());
+    for &v in vals {
+        encode_var_u32(out, v);
+    }
+}
+
+/// 解码 `count` 个 varint `u32`；返回消耗字节数（非法输入返回 usize::MAX）。
+pub fn decode_var_u32_slice(input: &[u8], count: usize, out: &mut [u32]) -> usize {
+    let mut off = 0usize;
+    for slot in out.iter_mut().take(count) {
+        let (v, used) = decode_var_u32(input, off);
+        if used == 0 {
+            return usize::MAX;
+        }
+        *slot = v;
+        off += used;
+    }
+    off
+}
+
 /// zigzag 逆变换。
 pub fn zigzag_decode(v: u64) -> i64 {
     ((v >> 1) as i64) ^ -((v & 1) as i64)

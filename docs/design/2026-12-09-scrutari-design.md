@@ -93,7 +93,7 @@ scrutari/                      # workspace
 |---|---|---|---|---|
 | D1 | 属性体系 | type_id 虚查表 attribute_provider，全链路虚调用 | 强类型 `Token{term,pos,start,end,payload,freq}` 一次传递；迭代器 trait 静态分发 + `Box<dyn>` 仅在装配层 | 分析/迭代热路径去虚化 |
 | D2 | 内存 invert | byte_block_pool + flat_hash_set + 裸指针回填 | per-thread `DocBuffer`：`HashMap<BytesRef, Vec<PostingBuf>>` 顺序追加，flush 时一次性 sort + 单遍编码，无回填 | 写路径 CPU 降、内存降 |
-| D3 | postings 编码 | 128 块 delta + simdcomp（块内统一 bits）| 128 块 delta + **masked/stream varint**（stream-vbyte SIMD，均值自适应）+ 尾块 varint；freq==1 隐式位保留 | 解码更快（SIMD varint 分支少）；位打包退化场景无 |
+| D3 | postings 编码 | 128 块 delta + simdcomp（块内统一 bits）| **定案（M2 微基准，docs/bench/m2-codec.md）**：全块（128 docs）bitpacking `compress_sorted`（doc delta）+ `compress`（freqs），bits 前缀 1 字节；尾块与 .pos/.pay 用 varint；stream-vbyte 仅留作参考 codec（aarch64 Scalar 全面劣于 varint） | decode ~4× varint、encode ~8×、体积最优 |
 | D4 | skip list | 多级 vlong child 链 ≤9 级 | **固定 stride 单级起步**：每 128 doc 块首写 (doc_id, offset, block_max_score) 数组，直接二分 seek；块数大时再加二级 | seek O(1) 定位块；实现/调试简单 |
 | D5 | term dictionary | burst trie + OpenFST，写路径复杂 | 排序 term 分块（≤64 terms/块，公共前缀压缩）+ 块间 **FST 索引**（fst crate，单遍构建，支持 seek_ge/fuzzy/wildcard 自动机） | 写内存大降；自动机查询直接跑在 FST 上 |
 | D6 | doc values | columnstore 8KB LZ4 块 + 键索引块 | **稠密数值 fastfield**（packed ints 直接寻址，range/O(1) 取值）+ 变长列（zstd level1 分块）；无"压缩率差回退原文"双路 | range 查询与字段读取快数倍；块体积小 |
@@ -118,10 +118,12 @@ scrutari/                      # workspace
    - **term 块**：`[u32 block_size][FST-format 块索引大小][terms...]`。块内每 term：`[varint prefix_len][suffix][term_meta]`。
    - **term_meta**（全 delta，前块锚定）：docs_count(vlong)、total_freq−docs_count(vlong, 仅 FREQ)、Δdoc_stream_start(vlong)、Δpos_stream_start(vlong)、Δpay_stream_start、pos_end；单 doc term 用 `e_single_doc` 短路；大 term 写 skip_offset。
    - **块索引**：`fst crate` map（term_suffix → 块内 offset），整 field 一个 FST，seek_ge 与 automaton 交集都走它。
-4. `postings_<field_id>.doc/.pos/.pay`：
-   - `.doc`：128-doc 块：`[u8 bits][delta-packed doc_id u32×128][packed freq]`（freq==1 隐式，freq>1 时同块附 freq 数组）；尾块 stream-vbyte。skip 数组在流尾：每块 `[doc_id u32][offset u64][block_max_freq f32][block_max_norm f32]`。
-   - `.pos`：位置 delta 128 块同构。
-   - `.pay`：offsets(start delta + len) 与 payload 分两个子流，块结构与 .doc 同构。
+4. `postings_<field_id>.doc/.pos/.pay`（D3 定案后实际布局，2026-12-10）：
+   - `.doc`：每 term 块序列（≤128 docs/块）：`[u16 count][u8 flags(bit0=有 freq 数组, bit1=全块)][payload]`。
+     全块：`[u8 doc_bits][bp sorted-delta docs][若 freq: u8 freq_bits][bp freqs]`；尾块：varint delta + varint freqs（freq==1 隐式位保留：无 freq 数组时全块 freq=1）。
+     每 term 块序列之后：skip 数组（单块 term 不写）：`[u32 num_blocks][entries: u32 last_doc, u64 doc_off, u64 pos_off, u64 pay_off, u32 max_freq]`（32B/条）。
+   - `.pos`：与 .doc 块 1:1：`[u16 count][varint 位置 delta（per-doc restart）]`。
+   - `.pay`：与 .doc 块 1:1：`[u16 count][varint: 每 occurrence (d_start,len)（per-doc restart）]`。
 5. `fastfields_<field_id>.ff`：稠密数值列（u32/u64/i64/f64/bool），packed ints 分块 + 块首 offset 索引；norms 列（u8 Norm3 语义）与排序键列同走此文件。
 6. `vars_<field_id>.ffv`：可变长 doc values：帧数组 `[u32 offset][u32 len]` 直接寻址 + zstd 块。
 7. `stored_<segment>.sf`：N docs 一块 zstd 压缩，块内 `[u32 doc_count][per-doc frame: fields{field_id,len,payload}]`。

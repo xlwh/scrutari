@@ -20,6 +20,19 @@ pub fn block_num_bits(values: &[u32]) -> u8 {
     BitPacker4x::new().num_bits(values)
 }
 
+/// 计算有序块（相对 `initial` 做 delta）的最大位宽。
+///
+/// # Panics
+/// `values` 长度不等于 [`BP_BLOCK_LEN`]。
+pub fn block_num_bits_sorted(initial: u32, values: &[u32]) -> u8 {
+    assert_eq!(
+        values.len(),
+        BP_BLOCK_LEN,
+        "bitpacking requires a full block"
+    );
+    BitPacker4x::new().num_bits_sorted(initial, values)
+}
+
 /// 按指定位宽打包一整块，追加到 `out`。
 ///
 /// 返回写入的字节数。

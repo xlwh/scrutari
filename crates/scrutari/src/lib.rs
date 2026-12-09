@@ -6,5 +6,7 @@ pub mod analysis;
 pub mod common;
 pub mod directory;
 pub mod error;
+pub mod formats;
+pub mod index;
 
 pub use error::{Result, ScrutariError};

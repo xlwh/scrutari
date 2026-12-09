@@ -6,10 +6,10 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 
-[[bin]]
-name = "scrutari-bench"
-path = "src/main.rs"
+[lib]
+path = "src/lib.rs"
 
 [dependencies]
 scrutari = { path = "../scrutari" }
 scrutari-easy = { path = "../scrutari-easy" }
+bitpacking.workspace = true
