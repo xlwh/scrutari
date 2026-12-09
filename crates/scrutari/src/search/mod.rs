@@ -12,7 +12,8 @@ use crate::formats::terms::TermMeta;
 use crate::index::index_reader::IndexState;
 use crate::index::segment_reader::SegmentReader;
 use iterator::{Conjunction, Disjunction, DocId, DocIterator, Exclusion, TermLeaf};
-use scorer::{ScorerKind, TermScorer};
+pub use scorer::ScorerKind;
+use scorer::TermScorer;
 
 /// 单条命中。
 #[derive(Debug, Clone, Copy, PartialEq)]

@@ -126,9 +126,11 @@
 - [x] **M7 里程碑验收（2026-12-10）**：报告含方法论与复现命令 ✓；§0 四项指标逐项结论——**召回 100%** = golden/对拍 150 项全绿（唯一可完全验证项 ✓）；写吞吐/查询延迟/存储/内存 = 绝对数字已测（EN 21.9k docs/s、369 B/doc、434MB peak；查询 p50 0.33–16.5ms 全谱），"对 iresearch"倍数因公开数据缺失如实标注不可直接验证（报告 §5），相对指标的结构性支撑（WAND/剪枝/ff 快路径/位打包编码）全部达成并附倍率证据；剩余热点清单入报告 §6
 
 ### M8 文档、发布收尾
-- [ ] 用户指南 docs/user/、API 示例 examples/、CHANGELOG
-- [ ] 全量回归 + clippy clean + 最终代码审查
-- [ ] memodb 沉淀（结论/坑/基准口径）
+- [x] **M8a**：用户指南 docs/user/guide.md（中文：quickstart/schema/Document/EasyWriter 事务语义/EasyReader 查询全类型/删除替换/合并策略/fastfield/existence/nested/并发与 MVCC/WAND/feature 矩阵）+ 根 README.md（简介/特性/quickstart/性能摘要→bench 报告/与 iresearch 关系）
+- [x] **M8b**：API 示例 crates/scrutari-easy/examples/（01_basic.rs / 02_numeric.rs / 03_nested.rs / 04_consolidation.rs；cargo build --examples 全编译验证）
+- [x] **M8c**：CHANGELOG.md（M0–M8 里程碑变更记录 + 已知限制）
+- [x] **M8d**：最终审查（2026-12-10）：全量 `cargo test --workspace --all-features` = **150 passed / 0 failed**；chinese feature（easy 4+4 + e2e 2）绿；clippy -D warnings = 0；fmt OK；examples 编译 0 警告；`cargo doc`（scrutari + scrutari-easy）0 warning；bench smoke 绿（M7a harness 常态化）；memodb M0–M8 全部沉淀完成
+- [x] **M8 里程碑验收**：全部交付物落盘（guide/README/examples×4/CHANGELOG）+ 最终审查证据齐全
 
 ## 测试与证据纪律
 

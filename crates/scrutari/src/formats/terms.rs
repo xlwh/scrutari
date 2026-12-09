@@ -3,7 +3,7 @@
 //! 设计（对齐设计文档 D5，替代 iresearch burst trie）：
 //! - `.trm`：按字段分组、term 升序的分块存储（≤64 terms/块），
 //!   块内公共前缀压缩；每 term 附 term_meta（vlong delta 链）。
-//! - `.fst`：`fst::Map`（key = [field_id u32 BE][term]，value = block_idx），
+//! - `.fst`：`fst::Map`（key = field_id u32 BE ‖ term，value = block_idx），
 //!   支持精确查找、`ge` 范围流与 automaton（prefix/fuzzy/wildcard，M4）。
 //! - `.trm` 尾部：`[u32 num_blocks][u64 block_offset × n]`（块偏移索引）。
 

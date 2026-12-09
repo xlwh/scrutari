@@ -2,7 +2,7 @@
 //!
 //! 并发模型（对齐设计文档 §5，D12）：
 //! - `get_batch()` 返回线程独占的 [`WriterBatch`]；每个 batch 持有
-//!   sealed（已封存待提交）+ active（当前写入）双 [`SegmentCtx`]。
+//!   sealed（已封存待提交）+ active（当前写入）双 SegmentCtx。
 //! - 全局 tick 单调时钟：按 generation 分域（`(gen+1) << 40` 起），
 //!   文档 tick 在 `start_doc` 时分配；删除查询 tick 取分配时刻。
 //! - `commit()`：串行锁内——封存边界时刻的 active（原子换段，写入者
