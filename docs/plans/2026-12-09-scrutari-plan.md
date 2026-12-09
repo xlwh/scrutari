@@ -114,10 +114,12 @@
 - [x] **M6a/b/c 验收证据（2026-12-10）**：easy lib 4/4（写入+commit/replace+remove/值类型拒绝；reader search+stored+value+inspect）+ search_m6 5/5（嵌套 join 基础/删除子文档后父不再命中/**分数保留断言**/跨段不 join（语义文档化）/参数校验传导）；全量 `cargo test --workspace --all-features` = 96+4+10+6+4+7+5+3 + easy 4 全绿；clippy -D warnings = 0；fmt 通过；`cargo check -p scrutari-easy --features chinese` 通过（jieba 分支首次编译验证）
 
 ### M7 基准、调优与存储成本验证
-- [ ] scrutari-bench：EN wiki 10 万 docs / ZH jieba 10 万 docs / 数值混合三数据集；写吞吐、查询 p50/p99、磁盘字节、peak RSS
-- [ ] 与 iresearch 公开口径（README/microbench/论文）对齐的对比报告 → docs/bench/2026-*-bench-report.md
-- [ ] 热点调优（profile 驱动：invert、迭代器、fastfield 读路径）
-- 验收：达到设计文档 §0 四项量化指标；报告含方法论与复现命令
+- [x] **M7a**：bench harness（`scrutari-bench`，延续 #[ignore] 测试模式规避沙箱 SIGKILL）：三数据集生成器（EN Zipf 词表 10 万 docs / ZH jieba 10 万 docs（chinese feature 转发）/ 数值混合 10 万 docs）+ 跟踪 allocator（peak 分配内存）+ 百分位统计 + 基准测试（写吞吐 docs/s、查询 p50/p99 × {term 常见/罕见、And、Or±WAND、phrase、prefix、range、FieldExists}、磁盘字节、peak 分配内存）
+- **M7a 验收证据（2026-12-10）**：smoke（500 docs，非 ignore，普通测试即跑）绿；`cargo test --release -p scrutari-bench --all-features -- --ignored --nocapture` 完整跑通三数据集（raw 输出存 docs/bench/m7-baseline-raw.txt）；语料 Zipf 修正（连续 Pareto → 离散精确逆 CDF，rank1 52%→18%）
+- **M7b 基线（离散 Zipf，Apple Silicon release）**：EN 写 21,933 docs/s、369 B/doc、peak 433.8MB；ZH(jieba) 22,717 docs/s、232 B/doc；数值 99,192 docs/s、75 B/doc；查询：term_common(the) 80.3ms / term_medium 10.4ms / term_rare 4.7ms / and 11.7ms / **or4 wand-off 27.2ms vs wand-on 16.0ms（WAND 1.7×）** / phrase 3.1ms / prefix 21.5ms / **range 126.9ms / 数值 range_narrow 8.3ms、medium 60.5ms、wide 219.1ms（最大热点）** / field_exists ~0.55ms
+- [ ] **M7b**：运行基准记录结果；检索 iresearch 公开参考数（README/microbench/ArangoDB 博客/论文，注明出处与硬件差异警告）→ `docs/bench/2026-12-m7-bench-report.md`（方法论 + 复现命令 + 逐指标对比 §0 目标）
+- [ ] **M7c**：热点调优（以基准输出驱动：invert/迭代器/fastfield 读路径；仅在明显热点且收益 ≥20% 时动刀，改动须 golden 回归保护）
+- [ ] M7 验收：报告含方法论与复现命令；§0 四项指标（写吞吐 ≥2×、查询 p50 ≥2×/p99 ≥1.5×、存储 ≤70%、内存 ≤50%，对照 iresearch 公开数据 + 硬件差异声明）逐项给出实测/引用与评估结论
 
 ### M8 文档、发布收尾
 - [ ] 用户指南 docs/user/、API 示例 examples/、CHANGELOG

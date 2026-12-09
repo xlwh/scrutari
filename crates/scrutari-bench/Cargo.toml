@@ -9,7 +9,15 @@ authors.workspace = true
 [lib]
 path = "src/lib.rs"
 
+[features]
+default = []
+# 中文分词基准（转发 easy → scrutari 的 jieba）
+chinese = ["scrutari-easy/chinese"]
+
 [dependencies]
 scrutari = { path = "../scrutari" }
 scrutari-easy = { path = "../scrutari-easy" }
 bitpacking.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

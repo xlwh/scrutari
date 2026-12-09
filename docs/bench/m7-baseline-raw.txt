@@ -1,0 +1,82 @@
+   Compiling scrutari-bench v0.1.0 (/Users/zhb/workspace/scrutari/crates/scrutari-bench)
+    Finished `release` profile [optimized + debuginfo] target(s) in 14.50s
+     Running unittests src/lib.rs (target/release/deps/scrutari_bench-540cfaab559bc8e6)
+
+running 4 tests
+@bench start
+=== M2 codec microbench (128-doc blocks, doc deltas) ===
+
+-- dense (gap~1-3) --
+@gen dense (gap~1-3)
+@varint dense (gap~1-3)
+  varint(delta)              encode    0.54 ns/val    8.00 bits/val
+  varint(delta)              decode    0.78 ns/val (sink=98656)
+@sv dense (gap~1-3)
+  stream-vbyte(delta)        encode    3.29 ns/val   10.10 bits/val
+  stream-vbyte(delta)        decode    2.95 ns/val (sink=12780633)
+@bp dense (gap~1-3)
+  bitpacking(delta)          encode    0.19 ns/val    3.06 bits/val
+  bitpacking(delta)          decode    0.27 ns/val (sink=98656)
+
+  summary dense (gap~1-3): enc varint=0.54 sv=3.29 bp=0.19 | dec varint=0.78 sv=2.95 bp=0.27 ns/val
+@done dense (gap~1-3)
+
+-- sparse (gap~50) --
+@gen sparse (gap~50)
+@varint sparse (gap~50)
+  varint(delta)              encode    0.52 ns/val    8.00 bits/val
+  varint(delta)              decode    0.73 ns/val (sink=1638233)
+@sv sparse (gap~50)
+  stream-vbyte(delta)        encode    2.27 ns/val   10.12 bits/val
+  stream-vbyte(delta)        decode    3.41 ns/val (sink=212159563)
+@bp sparse (gap~50)
+  bitpacking(delta)          encode    0.13 ns/val    6.06 bits/val
+  bitpacking(delta)          decode    0.30 ns/val (sink=1638233)
+
+  summary sparse (gap~50): enc varint=0.52 sv=2.27 bp=0.13 | dec varint=0.73 sv=3.41 bp=0.30 ns/val
+@done sparse (gap~50)
+test codec_bench::codec_microbench ... ok
+[num-100k] write: 100000 docs in 1.008s → 99192 docs/s
+[num-100k] storage: 7 MB (75 bytes/doc)
+[num-100k] peak alloc (write phase): 278.2 MB
+[q] range_narrow(val 100..200)   p50=   8254.3µs  p99=   9737.9µs  min=   4777.2µs  mean=   8085.3µs  iters=100
+[zh-100k] write: 100000 docs in 4.402s → 22717 docs/s
+[zh-100k] storage: 22 MB (232 bytes/doc)
+[zh-100k] peak alloc (write phase): 433.8 MB
+[en-100k] write: 100000 docs in 4.559s → 21933 docs/s (20000-doc commits)
+[en-100k] storage: 35 MB (369 bytes/doc)
+[en-100k] peak alloc (write phase): 433.8 MB
+[q] range_medium(val 0..10000)   p50=  60533.2µs  p99=  86393.3µs  min=  56776.0µs  mean=  64943.6µs  iters=100
+[q] zh term_common(数据)           p50=  62320.8µs  p99=  72437.5µs  min=  54398.8µs  mean=  62717.6µs  iters=100
+[q] zh term_rare(基因组)            p50=  14094.0µs  p99=  19236.2µs  min=   9801.9µs  mean=  14287.0µs  iters=100
+[q] term_common(body:the)        p50=  80324.5µs  p99=  91125.3µs  min=  71029.1µs  mean=  80605.0µs  iters=100
+[q] term_medium(body:people)     p50=  10405.5µs  p99=  14557.9µs  min=   6652.7µs  mean=  10467.7µs  iters=100
+[q] term_rare(body:tundra)       p50=   4725.3µs  p99=   6933.0µs  min=   2353.1µs  mean=   4866.3µs  iters=100
+[q] and(people,world)            p50=  11702.9µs  p99=  16294.3µs  min=   9457.2µs  mean=  12160.3µs  iters=100
+[q] or4(wand=off)                p50=  27237.1µs  p99=  34229.2µs  min=  20091.7µs  mean=  27354.2µs  iters=100
+[q] or4(wand=on)                 p50=  16022.9µs  p99=  20837.7µs  min=  13175.9µs  mean=  16379.1µs  iters=100
+[q] phrase(quick brown)          p50=   3143.8µs  p99=   5623.6µs  min=   2608.5µs  mean=   3576.3µs  iters=100
+[q] zh or2(wand=off)             p50= 101987.4µs  p99= 132419.7µs  min=  62069.5µs  mean=  95923.1µs  iters=100
+[q] prefix(go*)                  p50=  21526.0µs  p99=  30210.8µs  min=  16216.3µs  mean=  22092.3µs  iters=100
+[q] range_wide(val 1000..1e6)    p50= 219119.6µs  p99= 251070.9µs  min= 184770.7µs  mean= 211355.2µs  iters=100
+[q] field_exists(val)            p50=    556.8µs  p99=    630.7µs  min=    499.2µs  mean=    558.1µs  iters=100
+[q] term(flag:1)                 p50=    505.6µs  p99=    612.2µs  min=    443.5µs  mean=    510.5µs  iters=100
+[q] zh or2(wand=on)              p50=  89872.9µs  p99=  96209.3µs  min=  77879.6µs  mean=  89487.8µs  iters=100
+[q] zh phrase(全文索引)              p50=  34721.1µs  p99=  40815.5µs  min=  28895.7µs  mean=  34788.9µs  iters=100
+test e2e_bench::bench_zh_100k ... ok
+[q] range(num 10k..20k)          p50= 126903.6µs  p99= 145132.7µs  min= 109026.2µs  mean= 127611.0µs  iters=100
+[q] field_exists(num)            p50=    542.5µs  p99=    832.2µs  min=    505.7µs  mean=    574.4µs  iters=100
+[q] term(cat:news)               p50=    285.0µs  p99=    420.5µs  min=    214.6µs  mean=    290.1µs  iters=100
+test e2e_bench::bench_en_100k ... ok
+[q] and(range,cat=a)             p50= 210718.7µs  p99= 356031.8µs  min= 200613.2µs  mean= 220015.9µs  iters=100
+test e2e_bench::bench_numeric_100k ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 57.99s
+
+   Doc-tests scrutari_bench
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+EXIT=0

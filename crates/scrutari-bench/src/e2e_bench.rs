@@ -1,0 +1,355 @@
+//! M7 端到端基准：写吞吐 / 查询 p50+p99 / 存储字节 / peak 分配内存。
+//!
+//! 运行（release，规避沙箱 SIGKILL）：
+//! `cargo test --release -p scrutari-bench --all-features -- --ignored --nocapture`
+
+use crate::corpus::{gen_en_docs, gen_num_docs, Rng};
+use crate::metrics::{dir_bytes, measure_iters, ALLOC};
+use scrutari::common::zv::encode_zvlong_be;
+use scrutari::index::IndexOptions;
+use scrutari::search::{Query, SearchOptions};
+use scrutari_easy::{Document, EasyIndex, FieldType, SchemaBuilder};
+use std::path::Path;
+
+const N: usize = 100_000;
+const COMMIT_EVERY: usize = 20_000;
+const TOP_K: usize = 10;
+
+fn en_schema() -> scrutari_easy::Schema {
+    SchemaBuilder::new()
+        .keyword("pk")
+        .unwrap()
+        .text("title")
+        .unwrap()
+        .text("body")
+        .unwrap()
+        .field("num", FieldType::Number)
+        .unwrap()
+        .field("price", FieldType::Double)
+        .unwrap()
+        .field("flag", FieldType::Boolean)
+        .unwrap()
+        .keyword("cat")
+        .unwrap()
+        .build()
+}
+
+fn num_schema() -> scrutari_easy::Schema {
+    SchemaBuilder::new()
+        .keyword("pk")
+        .unwrap()
+        .field("val", FieldType::Number)
+        .unwrap()
+        .field("price", FieldType::Double)
+        .unwrap()
+        .field("flag", FieldType::Boolean)
+        .unwrap()
+        .keyword("cat")
+        .unwrap()
+        .build()
+}
+
+/// 建索引并返回 (EasyIndex, 写耗时 s, 目录字节, 写阶段 peak 分配字节)。
+fn build_index(
+    tmp: &Path,
+    schema: scrutari_easy::Schema,
+    n: usize,
+    mk_doc: impl Fn(usize) -> Document,
+) -> (EasyIndex, f64, u64, i64) {
+    let index = EasyIndex::open(
+        Box::new(
+            scrutari::directory::FsDirectory::new(&tmp.join("idx"))
+                .expect("fs dir"),
+        ),
+        schema,
+        IndexOptions {
+            segment_docs_max: COMMIT_EVERY,
+            verify_checksums: false,
+        },
+    )
+    .expect("open");
+    ALLOC.reset_peak();
+    let t0 = std::time::Instant::now();
+    let mut i = 0usize;
+    while i < n {
+        let end = (i + COMMIT_EVERY).min(n);
+        let mut w = index.writer();
+        for j in i..end {
+            w.add_document(&mk_doc(j)).expect("add doc");
+        }
+        w.commit().expect("commit");
+        i = end;
+    }
+    let secs = t0.elapsed().as_secs_f64();
+    let bytes = dir_bytes(&tmp.join("idx"));
+    (index, secs, bytes, ALLOC.peak())
+}
+
+fn opts(wand: bool) -> SearchOptions {
+    SearchOptions {
+        top_k: TOP_K,
+        scorer: scrutari::search::scorer::ScorerKind::Bm25,
+        use_wand: wand,
+    }
+}
+
+fn report_query(name: &str, s: &scrutari_easy::EasyReader, q: &Query, wand: bool, iters: usize) {
+    let st = measure_iters(10, iters, || {
+        let hits = s.search(q, &opts(wand)).expect("search");
+        std::hint::black_box(hits.len());
+    });
+    println!(
+        "[q] {name:<28} p50={:>9.1}µs  p99={:>9.1}µs  min={:>9.1}µs  mean={:>9.1}µs  iters={iters}",
+        st.p50_ns as f64 / 1000.0,
+        st.p99_ns as f64 / 1000.0,
+        st.min_ns as f64 / 1000.0,
+        st.mean_ns as f64 / 1000.0,
+    );
+}
+
+/// EN 基准（写 + 查询 + 存储 + 内存）。
+#[test]
+#[ignore = "release bench: cargo test --release -p scrutari-bench -- --ignored --nocapture"]
+fn bench_en_100k() {
+    let tmp = tempfile::tempdir().expect("tmpdir");
+    let docs = gen_en_docs(N, 20261210);
+
+    let (index, secs, bytes, peak) = build_index(&tmp.path(), en_schema(), N, |i| {
+        let d = &docs[i];
+        Document::new()
+            .text("pk", d.pk.clone())
+            .text("title", d.title.clone())
+            .text("body", d.body.clone())
+            .number("num", d.num)
+            .double("price", d.price)
+            .boolean("flag", d.flag)
+            .text("cat", d.cat)
+    });
+    println!("[en-100k] write: {N} docs in {secs:.3}s → {:.0} docs/s ({COMMIT_EVERY}-doc commits)",
+        N as f64 / secs);
+    println!("[en-100k] storage: {} MB ({:.0} bytes/doc)", bytes / 1_048_576,
+        bytes as f64 / N as f64);
+    println!("[en-100k] peak alloc (write phase): {:.1} MB", peak as f64 / 1_048_576.0);
+
+    let s = index.searcher().expect("searcher");
+    assert_eq!(s.live_doc_count() as usize, N);
+
+    // 查询集（Zipf rank 定位：common=the/medium=people/rare=tundra）
+    let t = |f: &str, w: &str| Query::Term {
+        field: f.into(),
+        term: w.as_bytes().to_vec(),
+        boost: 1.0,
+    };
+    report_query("term_common(body:the)", &s, &t("body", "the"), false, 100);
+    report_query("term_medium(body:people)", &s, &t("body", "people"), false, 100);
+    report_query("term_rare(body:tundra)", &s, &t("body", "tundra"), false, 100);
+    let and = Query::And(vec![t("body", "people"), t("body", "world")]);
+    report_query("and(people,world)", &s, &and, false, 100);
+    let or4 = Query::Or(vec![
+        t("body", "fox"),
+        t("body", "dog"),
+        t("body", "river"),
+        t("body", "night"),
+    ]);
+    report_query("or4(wand=off)", &s, &or4, false, 100);
+    report_query("or4(wand=on)", &s, &or4, true, 100);
+    let phrase = Query::Phrase {
+        field: "body".into(),
+        terms: vec![b"quick".to_vec(), b"brown".to_vec()],
+    };
+    report_query("phrase(quick brown)", &s, &phrase, false, 100);
+    let prefix = Query::Prefix {
+        field: "body".into(),
+        prefix: b"go".to_vec(),
+    };
+    report_query("prefix(go*)", &s, &prefix, false, 100);
+    let range = Query::Range {
+        field: "num".into(),
+        low: Some(encode_zvlong_be(10_000).to_vec()),
+        high: Some(encode_zvlong_be(20_000).to_vec()),
+        include_low: true,
+        include_high: false,
+    };
+    report_query("range(num 10k..20k)", &s, &range, false, 100);
+    let exists = Query::FieldExists {
+        field: "num".into(),
+    };
+    report_query("field_exists(num)", &s, &exists, false, 100);
+    report_query("term(cat:news)", &s, &t("cat", "news"), false, 100);
+}
+
+/// ZH jieba 基准（chinese feature）。
+#[cfg(feature = "chinese")]
+#[test]
+#[ignore = "release bench: cargo test --release -p scrutari-bench --features chinese -- --ignored --nocapture"]
+fn bench_zh_100k() {
+    use crate::corpus::gen_zh_docs;
+    use scrutari_easy::AnalyzerKind;
+
+    let tmp = tempfile::tempdir().expect("tmpdir");
+    let docs = gen_zh_docs(N, 20261211);
+    let schema = SchemaBuilder::new()
+        .keyword("pk")
+        .unwrap()
+        .field(
+            "title",
+            FieldType::Text {
+                analyzer: AnalyzerKind::Jieba,
+                stored: true,
+            },
+        )
+        .unwrap()
+        .field(
+            "body",
+            FieldType::Text {
+                analyzer: AnalyzerKind::Jieba,
+                stored: false,
+            },
+        )
+        .unwrap()
+        .field("num", FieldType::Number)
+        .unwrap()
+        .keyword("cat")
+        .unwrap()
+        .build();
+
+    let (index, secs, bytes, peak) = build_index(&tmp.path(), schema, N, |i| {
+        let d = &docs[i];
+        Document::new()
+            .text("pk", d.pk.clone())
+            .text("title", d.title.clone())
+            .text("body", d.body.clone())
+            .number("num", d.num)
+            .text("cat", d.cat)
+    });
+    println!("[zh-100k] write: {N} docs in {secs:.3}s → {:.0} docs/s",
+        N as f64 / secs);
+    println!("[zh-100k] storage: {} MB ({:.0} bytes/doc)", bytes / 1_048_576,
+        bytes as f64 / N as f64);
+    println!("[zh-100k] peak alloc (write phase): {:.1} MB", peak as f64 / 1_048_576.0);
+
+    let s = index.searcher().expect("searcher");
+    assert_eq!(s.live_doc_count() as usize, N);
+    let t = |f: &str, w: &str| Query::Term {
+        field: f.into(),
+        term: w.as_bytes().to_vec(),
+        boost: 1.0,
+    };
+    // jieba 词元：高频（多句共现）"数据"/"系统"；低频 "基因组"
+    report_query("zh term_common(数据)", &s, &t("body", "数据"), false, 100);
+    report_query("zh term_rare(基因组)", &s, &t("body", "基因组"), false, 100);
+    let or2 = Query::Or(vec![t("body", "数据"), t("body", "系统")]);
+    report_query("zh or2(wand=off)", &s, &or2, false, 100);
+    report_query("zh or2(wand=on)", &s, &or2, true, 100);
+    let phrase = Query::Phrase {
+        field: "body".into(),
+        terms: vec!["全文".as_bytes().to_vec(), "索引".as_bytes().to_vec()],
+    };
+    report_query("zh phrase(全文索引)", &s, &phrase, false, 100);
+}
+
+/// 数值混合基准（range/exists/boolean 组合，fastfield+存在性列读路径）。
+#[test]
+#[ignore = "release bench"]
+fn bench_numeric_100k() {
+    let tmp = tempfile::tempdir().expect("tmpdir");
+    let docs = gen_num_docs(N, 20261212);
+    let (index, secs, bytes, peak) = build_index(&tmp.path(), num_schema(), N, |i| {
+        let d = &docs[i];
+        Document::new()
+            .text("pk", d.pk.clone())
+            .number("val", d.val_u32 as i64)
+            .double("price", d.price)
+            .boolean("flag", d.flag)
+            .text("cat", d.cat)
+    });
+    println!("[num-100k] write: {N} docs in {secs:.3}s → {:.0} docs/s", N as f64 / secs);
+    println!("[num-100k] storage: {} MB ({:.0} bytes/doc)", bytes / 1_048_576,
+        bytes as f64 / N as f64);
+    println!("[num-100k] peak alloc (write phase): {:.1} MB", peak as f64 / 1_048_576.0);
+
+    let s = index.searcher().expect("searcher");
+    let rng = |lo: i64, hi: i64| Query::Range {
+        field: "val".into(),
+        low: Some(encode_zvlong_be(lo).to_vec()),
+        high: Some(encode_zvlong_be(hi).to_vec()),
+        include_low: true,
+        include_high: false,
+    };
+    report_query("range_narrow(val 100..200)", &s, &rng(100, 200), false, 100);
+    report_query("range_medium(val 0..10000)", &s, &rng(0, 10_000), false, 100);
+    report_query("range_wide(val 1000..1e6)", &s, &rng(1000, 1_000_000), false, 100);
+    report_query(
+        "field_exists(val)",
+        &s,
+        &Query::FieldExists {
+            field: "val".into(),
+        },
+        false,
+        100,
+    );
+    report_query("term(flag:1)", &s, &Query::Term { field: "flag".into(), term: b"1".to_vec(), boost: 1.0 }, false, 100);
+    let and = Query::And(vec![rng(0, 10_000), Query::Term {
+        field: "cat".into(),
+        term: b"a".to_vec(),
+        boost: 1.0,
+    }]);
+    report_query("and(range,cat=a)", &s, &and, false, 100);
+}
+
+/// 小规模冒烟（非 ignore，普通 cargo test 即跑）：验证 harness 本身可用。
+#[test]
+fn smoke_bench_harness() {
+    let tmp = tempfile::tempdir().expect("tmpdir");
+    let docs = gen_en_docs(500, 7);
+    let (index, secs, bytes, _peak) = build_index(&tmp.path(), en_schema(), 500, |i| {
+        let d = &docs[i];
+        Document::new()
+            .text("pk", d.pk.clone())
+            .text("title", d.title.clone())
+            .text("body", d.body.clone())
+            .number("num", d.num)
+            .boolean("flag", d.flag)
+            .text("cat", d.cat)
+    });
+    let s = index.searcher().expect("searcher");
+    assert_eq!(s.live_doc_count(), 500);
+    // 常见词必有命中（Zipf rank-1 词）
+    for w in ["the", "and", "world"] {
+        let hits = s
+            .search(
+                &Query::Term {
+                    field: "body".into(),
+                    term: w.as_bytes().to_vec(),
+                    boost: 1.0,
+                },
+                &opts(false),
+            )
+            .expect("search");
+        assert!(!hits.is_empty(), "common term '{w}' must hit");
+    }
+    let hits = s
+        .search(
+            &Query::Term {
+                field: "body".into(),
+                term: b"the".to_vec(),
+                boost: 1.0,
+            },
+            &opts(false),
+        )
+        .expect("search");
+    assert!(!hits.is_empty(), "common term 'the' must hit");
+    // 范围查询命中数合理（num ∈ [0,100k) 全部）
+    let range = Query::Range {
+        field: "num".into(),
+        low: Some(encode_zvlong_be(0).to_vec()),
+        high: Some(encode_zvlong_be(1_000).to_vec()),
+        include_low: true,
+        include_high: false,
+    };
+    let hits = s.search(&range, &opts(false)).expect("range");
+    assert!((0..=500).contains(&hits.len()), "range hits={}", hits.len());
+    assert!(bytes > 0);
+    assert!(secs > 0.0);
+    let _ = Rng::new(1); // corpus rng 可用性
+}

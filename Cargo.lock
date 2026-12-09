@@ -843,6 +843,7 @@ dependencies = [
  "bitpacking",
  "scrutari",
  "scrutari-easy",
+ "tempfile",
 ]
 
 [[package]]
