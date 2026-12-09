@@ -155,6 +155,101 @@ impl DocIterator for DocListIterator {
     }
 }
 
+/// 过滤迭代器：包装内层迭代器，仅放行 `allow`（升序无重复）中的 doc。
+///
+/// 分数透传内层（ByNestedFilter 保留 group 打分）；耗尽契约 `doc()` =
+/// `u32::MAX`。`allow` 为空 → 直接空迭代器语义。
+pub struct FilteringIterator<'a> {
+    inner: Box<dyn DocIterator + Send + 'a>,
+    allow: Vec<DocId>,
+    cur: Option<DocId>,
+}
+
+impl<'a> FilteringIterator<'a> {
+    /// 创建（`allow` 升序且无重复；内部去重排序保证）。
+    pub fn new(inner: Box<dyn DocIterator + Send + 'a>, allow: Vec<DocId>) -> Self {
+        let mut allow = allow;
+        allow.sort_unstable();
+        allow.dedup();
+        FilteringIterator {
+            inner,
+            allow,
+            cur: None,
+        }
+    }
+
+    /// 首个 ≥ target 的允许 doc。
+    fn next_allowed_ge(&self, target: DocId) -> Option<DocId> {
+        let i = self.allow.partition_point(|&d| d < target);
+        self.allow.get(i).copied()
+    }
+}
+
+impl DocIterator for FilteringIterator<'_> {
+    fn advance(&mut self) -> Option<DocId> {
+        loop {
+            match self.inner.advance() {
+                Some(d) if self.allow.contains(&d) => {
+                    self.cur = Some(d);
+                    return Some(d);
+                }
+                Some(_) => continue,
+                None => {
+                    self.cur = None;
+                    return None;
+                }
+            }
+        }
+    }
+
+    fn seek(&mut self, target: DocId) -> Option<DocId> {
+        // 已在 ≥ target 的允许 doc 上：直接返回（与叶子 seek 契约一致）
+        if let Some(cur) = self.cur {
+            if cur >= target {
+                return Some(cur);
+            }
+        }
+        let Some(mut next_allowed) = self.next_allowed_ge(target) else {
+            self.cur = None;
+            return None;
+        };
+        loop {
+            match self.inner.seek(next_allowed) {
+                Some(d) if d == next_allowed => {
+                    self.cur = Some(d);
+                    return Some(d);
+                }
+                Some(d) => {
+                    // 内层跳过了 next_allowed → 下一个允许 doc ≥ d
+                    match self.next_allowed_ge(d) {
+                        Some(a) => next_allowed = a,
+                        None => {
+                            self.cur = None;
+                            return None;
+                        }
+                    }
+                }
+                None => {
+                    self.cur = None;
+                    return None;
+                }
+            }
+        }
+    }
+
+    fn doc(&self) -> DocId {
+        self.cur.unwrap_or(u32::MAX)
+    }
+
+    fn score(&self) -> f32 {
+        self.inner.score()
+    }
+
+    fn size_hint(&self) -> u64 {
+        self.inner.size_hint()
+    }
+}
+
 /// term 叶子迭代器（借用段 reader）。
 pub struct TermLeaf<'a> {
     it: PostingsIter<'a>,

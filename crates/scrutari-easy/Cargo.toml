@@ -11,5 +11,10 @@ scrutari = { path = "../scrutari" }
 thiserror.workspace = true
 tracing.workspace = true
 
+[features]
+default = []
+# 中文分词（转发 scrutari 的 jieba-rs）
+chinese = ["scrutari/chinese"]
+
 [dev-dependencies]
 tempfile.workspace = true

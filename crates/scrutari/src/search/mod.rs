@@ -89,6 +89,17 @@ pub enum Query {
         max_gram: usize,
         threshold: f32,
     },
+    /// 嵌套过滤（M6c，对齐 iresearch by_nested_filter）：匹配 group 子查询
+    /// 命中且 `key_field` 上的 join key term 与某个 nested 命中文档共享的
+    /// 文档（分数 = group 分数）。
+    ByNestedFilter {
+        /// join key 字段（group 与 nested 文档在该字段写入同一 key term）。
+        key_field: String,
+        /// 父/组过滤。
+        group: Box<Query>,
+        /// 子/嵌套过滤。
+        nested: Box<Query>,
+    },
 }
 
 /// 搜索选项。
@@ -232,6 +243,17 @@ pub fn prepare(query: &Query) -> Result<PreparedQuery> {
                     "ngram text must be non-empty valid UTF-8".into(),
                 ));
             }
+        }
+        Query::ByNestedFilter {
+            key_field,
+            group,
+            nested,
+        } => {
+            if key_field.is_empty() {
+                return Err(ScrutariError::InvalidArgument("empty key_field".into()));
+            }
+            prepare(group)?;
+            prepare(nested)?;
         }
     }
     Ok(PreparedQuery {
@@ -408,6 +430,61 @@ pub fn execute_segment<'a>(
                 })
                 .collect();
             execute_segment(seg, &Query::MinMatch { subs, min_match }, scorer_kind)
+        }
+        Query::ByNestedFilter {
+            key_field,
+            group,
+            nested,
+        } => {
+            let Some(kfid) = seg.meta().field_by_name(key_field).map(|f| f.id) else {
+                return Ok(Box::new(iterator::EmptyIterator::new()));
+            };
+            // 1. nested 命中物化（叶子迭代器均为 live-only）
+            let mut nested_it = execute_segment(seg, nested, scorer_kind)?;
+            let mut nested_docs = std::collections::HashSet::new();
+            while let Some(d) = nested_it.advance() {
+                nested_docs.insert(d);
+            }
+            if nested_docs.is_empty() {
+                return Ok(Box::new(iterator::EmptyIterator::new()));
+            }
+            // 2. key 反查：nested docs 拥有的 key term（一次 key_field term 扫描）
+            let mut keys: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+            let mut titer = seg.terms_iter(kfid)?;
+            while let Some(e) = titer.next_entry()? {
+                let mut it = seg.postings(kfid, &e.meta)?;
+                while let Some((d, _)) = it.advance() {
+                    if nested_docs.contains(&d) {
+                        keys.insert(e.term.clone());
+                        break;
+                    }
+                }
+            }
+            if keys.is_empty() {
+                return Ok(Box::new(iterator::EmptyIterator::new()));
+            }
+            // 3. group docs = 拥有这些 key 的 live docs
+            let mut group_ok: Vec<u32> = Vec::new();
+            for term in &keys {
+                if let Some(tm) = seg.term_info(kfid, term)? {
+                    let mut it = seg.postings(kfid, &tm)?;
+                    while let Some((d, _)) = it.advance() {
+                        if !seg.is_masked(d) {
+                            group_ok.push(d);
+                        }
+                    }
+                }
+            }
+            group_ok.sort_unstable();
+            group_ok.dedup();
+            if group_ok.is_empty() {
+                return Ok(Box::new(iterator::EmptyIterator::new()));
+            }
+            // 4. group 子查询 + 过滤（分数 = group）
+            let group_it = execute_segment(seg, group, scorer_kind)?;
+            Ok(Box::new(iterator::FilteringIterator::new(
+                group_it, group_ok,
+            )))
         }
         Query::Prefix { field, prefix } => {
             let Some(fid) = seg.meta().field_by_name(field).map(|f| f.id) else {

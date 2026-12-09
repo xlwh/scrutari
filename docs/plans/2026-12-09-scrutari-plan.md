@@ -106,10 +106,11 @@
 - [ ] 验收：删除后合并正确性（live doc 连续、term/doc/stored/norms 全对）+ 多轮写删合压 IO 稳定性（无文件泄漏）+ fastfield/existence roundtrip + 全量回归三件套
 
 ### M6 高层 SDK（scrutari-easy）+ nested
-- [ ] EasyIndex / schema 字段（Text/Keyword/Number/Float/Double/Boolean/stored-only）
-- [ ] Searcher / index_inspector / consolidate(policy)
-- [ ] ByNestedFilter（父子嵌套查询）
-- 验收：端到端集成测试（建索引→搜索→更新→合并→快照读全流程）
+- [x] **M6a**：Schema（`FieldType` 7 类 + `AnalyzerKind`{Standard/Raw/Ngram/Jieba} + SchemaBuilder 链式；→ FieldFeatures 映射如计划）+ EasyIndex（IndexWriter 封装 + open 时 declare_field）+ Document builder（typed text/stored/number/float/double/boolean）+ EasyWriter（add_document 按 schema 分派编码 + **replace = 同事务 remove+add（iresearch tick 语义）** + remove + commit；值类型/schema 不匹配拒绝；jieba 需 `chinese` feature（easy crate 转发 `scrutari/chinese`））
+- [x] **M6b**：EasyReader（search（prepare+全段执行+TopK）+ `stored(hit)`（按 schema 类型解码 StoredValue::Text/Bytes）+ `value(hit, field)`（fastfield 回读）+ `inspect()`（段统计：name/doc/live/byte_size（经段目录句柄实际计字节）；字段统计跨段聚合 = index_inspector 对齐）+ EasyIndex::consolidate 透传）
+- [x] **M6c**：ByNestedFilter：`Query::ByNestedFilter{key_field, group, nested}`（**段内 join 语义，与 iresearch 一致：nested 子文档与父同段**）；执行 = nested 物化（叶子均 live-only）→ key_field term 扫描反查 nested docs 的 key 集合 → key∈集合的 live docs = group_ok → `FilteringIterator`（iterator.rs：allow 升序去重 + advance 过滤 + seek 二分 + **分数透传内层** + seek 幂等守卫/耗尽契约）
+- [ ] **M6d**：端到端集成测试（全字段类型：建索引→搜索→更新→删除→合并→快照读全流程 + nested 对拍）
+- [x] **M6a/b/c 验收证据（2026-12-10）**：easy lib 4/4（写入+commit/replace+remove/值类型拒绝；reader search+stored+value+inspect）+ search_m6 5/5（嵌套 join 基础/删除子文档后父不再命中/**分数保留断言**/跨段不 join（语义文档化）/参数校验传导）；全量 `cargo test --workspace --all-features` = 96+4+10+6+4+7+5+3 + easy 4 全绿；clippy -D warnings = 0；fmt 通过；`cargo check -p scrutari-easy --features chinese` 通过（jieba 分支首次编译验证）
 
 ### M7 基准、调优与存储成本验证
 - [ ] scrutari-bench：EN wiki 10 万 docs / ZH jieba 10 万 docs / 数值混合三数据集；写吞吐、查询 p50/p99、磁盘字节、peak RSS
