@@ -26,8 +26,8 @@ struct StoredFrame {
 #[derive(Debug)]
 pub struct SegmentWriter {
     seg_name: String,
-    /// 字段缓冲（按 field id 下标）。
-    fields: Vec<FieldBuf>,
+    /// 字段缓冲（按 field id 下标；合并路径直接注入 postings，pub(crate)）。
+    pub(crate) fields: Vec<FieldBuf>,
     field_ids: HashMap<String, u32>,
     /// stored 帧按 doc 顺序。
     stored: Vec<StoredFrame>,

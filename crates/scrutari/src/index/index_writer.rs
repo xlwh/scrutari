@@ -301,6 +301,8 @@ impl IndexWriter {
                 for f in &seg.files {
                     guards.push(cleaner.guard(f.clone()));
                 }
+                // 段级 meta.json 同样受保护（旧段 meta.json 随旧段清理）
+                guards.push(cleaner.guard(format!("{}.meta.json", seg.name)));
             }
         }
 
@@ -318,6 +320,96 @@ impl IndexWriter {
     fn next_seg_name(&self) -> String {
         let n = self.inner.seg_counter.fetch_add(1, Ordering::Relaxed);
         format!("seg_{n:06}")
+    }
+
+    /// 合并段（consolidation，D13）：policy 选取待合并段 → merge_segments
+    /// 重建（doc id 重映射 + live 过滤 + stored/norms/ff/存在性/ticks 重写）
+    /// → 两阶段 meta 提交 → meta_guards 刷新 + cleaner 清理旧文件。
+    ///
+    /// 与 commit 互斥（commit_lock）；pending 删除查询不受影响（下次 commit
+    /// 对合并后的段照常应用——段保留源 doc tick）。返回 Some(新 generation)；
+    /// policy 选取不足 2 段 → None（无操作）。
+    pub fn consolidate(
+        &self,
+        policy: &dyn crate::index::merge::MergePolicy,
+    ) -> Result<Option<u64>> {
+        let inner = &self.inner;
+        let _commit = inner.commit_lock.lock();
+        let fields = inner.fields.read().clone();
+        let current = inner.last_meta.read().clone();
+
+        let picked = policy.pick(&current.segments);
+        if picked.len() < 2 {
+            return Ok(None);
+        }
+
+        // 源段 reader（verify 语义与 writer 内部一致）
+        let mut sources = Vec::with_capacity(picked.len());
+        for name in &picked {
+            let entry = current
+                .segments
+                .iter()
+                .find(|s| &s.name == name)
+                .ok_or_else(|| ScrutariError::corrupted_msg("consolidate: picked missing"))?;
+            let smeta = crate::formats::meta::SegmentMeta {
+                name: entry.name.clone(),
+                doc_count: entry.doc_count,
+                live_doc_count: entry.live_doc_count,
+                version: entry.version,
+                files: entry.files.clone(),
+                fields: fields.clone(),
+            };
+            sources.push(crate::index::segment_reader::SegmentReader::open(
+                inner.dir.as_ref(),
+                smeta,
+                inner.options.verify_checksums,
+            )?);
+        }
+
+        // 合并 → 新段
+        let name = self.next_seg_name();
+        let (mut entry, _doc_ticks) =
+            crate::index::merge::merge_segments(inner.dir.as_ref(), &name, &fields, &sources)?;
+        entry.byte_size = crate::index::merge::segment_byte_size(inner.dir.as_ref(), &name)?;
+
+        // 新 segments = 未选中 + merged（保持原顺序，merged 追加）
+        let mut segments: Vec<SegmentEntry> = current
+            .segments
+            .iter()
+            .filter(|s| !picked.contains(&s.name))
+            .cloned()
+            .collect();
+        segments.push(entry);
+
+        // 两阶段提交
+        let generation = inner.generation.load(Ordering::Relaxed) + 1;
+        let meta = IndexMeta {
+            generation,
+            segment_counter: inner.seg_counter.load(Ordering::Relaxed),
+            fields,
+            segments,
+        };
+        write_index_meta(inner.dir.as_ref(), &meta)?;
+        *inner.last_meta.write() = meta;
+        inner.generation.store(generation, Ordering::Relaxed);
+
+        // meta_guards 刷新 + cleaner（与 commit 相同语义）
+        {
+            let mut guards = inner.meta_guards.lock();
+            guards.clear();
+            let cleaner = crate::directory::cleaner::DirectoryCleaner::new(Arc::clone(&inner.refs));
+            for seg in &inner.last_meta.read().segments {
+                for f in &seg.files {
+                    guards.push(cleaner.guard(f.clone()));
+                }
+                // 段级 meta.json 同样受保护（旧段 meta.json 随旧段清理）
+                guards.push(cleaner.guard(format!("{}.meta.json", seg.name)));
+            }
+        }
+        let cleaner = crate::directory::cleaner::DirectoryCleaner::new(Arc::clone(&inner.refs));
+        cleaner.clean(inner.dir.as_ref())?;
+
+        Ok(Some(generation))
     }
 
     /// flush 一个内存段上下文：应用查询 → SegmentWriter::finish → ticks/mask/meta。
@@ -381,12 +473,14 @@ impl IndexWriter {
             &json,
         )?;
 
+        let byte_size = crate::index::merge::segment_byte_size(self.inner.dir.as_ref(), &name)?;
         Ok(SegmentEntry {
             name,
             live_doc_count: live,
             version: meta.version,
             files: meta.files,
             doc_count,
+            byte_size,
         })
     }
 

@@ -83,13 +83,15 @@ impl DirectoryCleaner {
 
     /// 扫描目录，删除 refcount==0 的文件。
     ///
-    /// 元数据文件（`index_meta.json(.tmp)`、`*.meta.json`）永不清除。
+    /// 索引级元数据（`index_meta.json`/`.tmp`）永不清除；段级
+    /// `{seg}.meta.json` 与普通文件同样走引用计数（commit/consolidate 的
+    /// meta_guards 保护当前段，旧段 meta.json 随旧段一并清理）。
     /// 返回被删除的文件列表。refcount>0 的文件保持不动。
     pub fn clean(&self, dir: &dyn Directory) -> Result<Vec<PathBuf>> {
         let mut removed = Vec::new();
         for f in dir.list()? {
             let s = f.to_string_lossy();
-            if s == "index_meta.json" || s.ends_with(".meta.json") {
+            if s == "index_meta.json" || s.starts_with("index_meta.json.tmp") {
                 continue;
             }
             if self.refs.refcount(&f) == 0 {

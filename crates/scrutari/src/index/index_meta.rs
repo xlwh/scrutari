@@ -17,6 +17,9 @@ pub struct SegmentEntry {
     pub version: u32,
     /// 段文件清单（相对名，含 mask/ticks）。
     pub files: Vec<String>,
+    /// 段文件总字节（SizePolicy 用；旧 meta 缺省 0）。
+    #[serde(default)]
+    pub byte_size: u64,
 }
 
 /// 索引元数据。
@@ -85,6 +88,7 @@ mod tests {
                 live_doc_count: 5,
                 version: 2,
                 files: vec!["seg_000000.doc".into()],
+                byte_size: 0,
             }],
         };
         write_index_meta(&dir, &meta).unwrap();

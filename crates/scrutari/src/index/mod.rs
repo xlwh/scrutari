@@ -3,6 +3,7 @@
 pub mod index_meta;
 pub mod index_reader;
 pub mod index_writer;
+pub mod merge;
 pub mod segment_reader;
 pub mod segment_writer;
 
@@ -112,6 +113,26 @@ impl PostingBuf {
     /// term 的总出现次数（Σfreq）。
     pub fn freq_sum(&self) -> u64 {
         self.freqs.iter().map(|&f| f as u64).sum()
+    }
+
+    /// 合并路径批量追加一个 doc 的 postings（freq/positions/offsets 直拷）。
+    ///
+    /// 约束：doc 严格升序（跨段新 id 单调递增；段内 postings 本就升序）。
+    /// `positions`/`offsets` 按字段特征裁剪（调用方保证空 = 不记录）。
+    pub fn merge_doc(&mut self, doc: u32, freq: u32, positions: &[u32], offsets: &[(u32, u32)]) {
+        debug_assert!(
+            self.last_doc == u32::MAX || doc > self.last_doc,
+            "merge_doc requires strictly ascending docs"
+        );
+        if self.last_doc != doc {
+            self.docs.push(doc);
+            self.freqs.push(freq);
+            self.pos_bounds.push(self.pos_flat.len() as u32);
+            self.off_bounds.push(self.off_flat.len() as u32);
+            self.last_doc = doc;
+        }
+        self.pos_flat.extend_from_slice(positions);
+        self.off_flat.extend_from_slice(offsets);
     }
 }
 
