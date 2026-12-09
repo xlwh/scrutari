@@ -338,6 +338,17 @@ impl SegmentWriter {
             let name = format!("{seg}.ff{fid}");
             write_bytes_file(dir, &name, &bytes)?;
             files.push(name);
+
+            // column_existence（M5b）：显式设置数值的 docs（含后续被删 doc，
+            // 查询层过滤）；字段有 ff 特征即写（空位图也写，保持不变量）。
+            let mut out = Vec::with_capacity(24 + fbuf.ff_exists.serialized_size());
+            write_header(&mut out, FileKind::Existence, b"");
+            let body_off = out.len();
+            out.extend_from_slice(&crate::common::bitmap::mask_serialize(&fbuf.ff_exists));
+            write_footer(&mut out, body_off);
+            let ex_name = format!("{seg}.ex{fid}");
+            write_bytes_file(dir, &ex_name, &out)?;
+            files.push(ex_name);
         }
 
         // ---- stored ----

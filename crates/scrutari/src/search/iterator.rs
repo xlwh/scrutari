@@ -84,6 +84,77 @@ impl DocIterator for EmptyIterator {
     }
 }
 
+/// 文档列表迭代器（column_existence 等静态 doc 集合；分数恒 0，freq 1）。
+///
+/// 遵守耗尽契约：耗尽后 `doc()` 返回 `u32::MAX`。
+pub struct DocListIterator {
+    /// 升序 doc 列表（构造时已过滤被删 doc）。
+    docs: Vec<DocId>,
+    idx: usize,
+    cur: Option<DocId>,
+}
+
+impl DocListIterator {
+    /// 创建（`docs` 必须升序且无重复）。
+    pub fn new(docs: Vec<DocId>) -> Self {
+        DocListIterator {
+            docs,
+            idx: 0,
+            cur: None,
+        }
+    }
+}
+
+impl DocIterator for DocListIterator {
+    fn advance(&mut self) -> Option<DocId> {
+        if self.idx < self.docs.len() {
+            let d = self.docs[self.idx];
+            self.idx += 1;
+            self.cur = Some(d);
+            Some(d)
+        } else {
+            self.cur = None;
+            None
+        }
+    }
+
+    fn seek(&mut self, target: DocId) -> Option<DocId> {
+        // 已在 ≥ target 的 doc 上：直接返回（与 TermLeaf::seek 契约一致）
+        if let Some(cur) = self.cur {
+            if cur >= target {
+                return Some(cur);
+            }
+        }
+        match self.docs[self.idx.min(self.docs.len())..].binary_search(&target) {
+            Ok(i) => {
+                self.idx += i + 1;
+                self.cur = Some(target);
+                Some(target)
+            }
+            Err(i) => {
+                let pos = self.idx + i;
+                if pos < self.docs.len() {
+                    self.idx = pos + 1;
+                    self.cur = Some(self.docs[pos]);
+                    Some(self.docs[pos])
+                } else {
+                    self.idx = self.docs.len();
+                    self.cur = None;
+                    None
+                }
+            }
+        }
+    }
+
+    fn doc(&self) -> DocId {
+        self.cur.unwrap_or(u32::MAX)
+    }
+
+    fn size_hint(&self) -> u64 {
+        self.docs.len() as u64
+    }
+}
+
 /// term 叶子迭代器（借用段 reader）。
 pub struct TermLeaf<'a> {
     it: PostingsIter<'a>,
@@ -404,9 +475,10 @@ impl<'a> DocIterator for Conjunction<'a> {
         if self.done {
             return None;
         }
-        // lead 推进；其余 converge
-        let lead = &mut self.subs[0];
-        let Some(mut candidate) = lead.advance() else {
+        // lead 推进；其余 converge。
+        // 关键不变量：candidate 变化（follower 或 lead 前移）时双方都必须
+        // 收敛到新 candidate，emit 前全部子迭代器精确位于 candidate。
+        let Some(mut candidate) = self.subs[0].advance() else {
             self.done = true;
             self.cur = None;
             return None;
@@ -417,8 +489,18 @@ impl<'a> DocIterator for Conjunction<'a> {
                     Some(d) if d == candidate => {}
                     Some(d) => {
                         candidate = d;
-                        // 其他子迭代器可能已 > candidate，重新收敛
-                        continue 'outer;
+                        // lead 也要收敛；若 lead 越过新候选则继续收敛 follower
+                        match self.subs[0].seek(candidate) {
+                            Some(d2) => {
+                                candidate = d2;
+                                continue 'outer;
+                            }
+                            None => {
+                                self.done = true;
+                                self.cur = None;
+                                return None;
+                            }
+                        }
                     }
                     None => {
                         self.done = true;
@@ -437,8 +519,7 @@ impl<'a> DocIterator for Conjunction<'a> {
         if self.done {
             return None;
         }
-        let lead = &mut self.subs[0];
-        let Some(mut candidate) = lead.seek(target) else {
+        let Some(mut candidate) = self.subs[0].seek(target) else {
             self.done = true;
             self.cur = None;
             return None;
@@ -449,10 +530,21 @@ impl<'a> DocIterator for Conjunction<'a> {
                     Some(d) if d == candidate => {}
                     Some(d) => {
                         candidate = d;
-                        continue 'outer;
+                        match self.subs[0].seek(candidate) {
+                            Some(d2) => {
+                                candidate = d2;
+                                continue 'outer;
+                            }
+                            None => {
+                                self.done = true;
+                                self.cur = None;
+                                return None;
+                            }
+                        }
                     }
                     None => {
                         self.done = true;
+                        self.cur = None;
                         return None;
                     }
                 }

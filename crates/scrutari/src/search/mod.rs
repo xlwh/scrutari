@@ -75,6 +75,9 @@ pub enum Query {
     },
     /// 短语（连续位置）。
     Phrase { field: String, terms: Vec<Vec<u8>> },
+    /// 字段存在（column_existence；M5b，仅数值 fastfield 字段精确支持，
+    /// 非 ff 字段执行时空结果）。
+    FieldExists { field: String },
 }
 
 /// 搜索选项。
@@ -188,6 +191,11 @@ pub fn prepare(query: &Query) -> Result<PreparedQuery> {
             }
         }
         Query::All => {}
+        Query::FieldExists { field } => {
+            if field.is_empty() {
+                return Err(ScrutariError::InvalidArgument("empty field".into()));
+            }
+        }
     }
     Ok(PreparedQuery {
         query: query.clone(),
@@ -263,6 +271,17 @@ pub fn execute_segment<'a>(
             Ok(Box::new(leaf))
         }
         Query::All => Ok(Box::new(iterator::AllIterator::new(seg, 0.0))),
+        Query::FieldExists { field } => {
+            let Some(fid) = seg.meta().field_by_name(field).map(|f| f.id) else {
+                return Ok(Box::new(iterator::EmptyIterator::new()));
+            };
+            let Some(ex) = seg.field_exists_docs(fid) else {
+                return Ok(Box::new(iterator::EmptyIterator::new()));
+            };
+            // 存在性列含删除 doc；查询层过滤（分数恒 0，freq 1）
+            let docs: Vec<u32> = ex.iter().filter(|d| !seg.is_masked(*d)).collect();
+            Ok(Box::new(iterator::DocListIterator::new(docs)))
+        }
         Query::And(subs) => {
             let mut iters = Vec::with_capacity(subs.len());
             for s in subs {

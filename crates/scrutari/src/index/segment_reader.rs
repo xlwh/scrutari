@@ -38,6 +38,8 @@ pub struct SegmentReader {
     norms: Vec<Option<FileSlice>>,
     /// fastfield 数值列（按 field id 下标；D6，M5a）。
     fastfields: Vec<Option<crate::formats::fastfield::FastFieldReader>>,
+    /// column_existence 位图（按 field id 下标；显式设置数值的 docs，M5b）。
+    existence: Vec<Option<DocsMask>>,
     /// per-doc tick 列（u64 LE × doc_count；M3 删除语义依赖）。
     ticks: Option<FileSlice>,
     mask: Option<DocsMask>,
@@ -110,6 +112,23 @@ impl SegmentReader {
                 None
             });
         }
+        let mut existence = Vec::with_capacity(meta.fields.len());
+        for f in &meta.fields {
+            let path = format!("{seg}.ex{}", f.id);
+            existence.push(if meta.files.contains(&path) {
+                let full = dir.open_read(Path::new(&path))?;
+                let (s, e) = crate::formats::validate_file(&full, FileKind::Existence, verify)?;
+                let mut buf = vec![0u8; (e - s) as usize];
+                if !buf.is_empty() {
+                    full.read_at(s, &mut buf)?;
+                    Some(mask_deserialize(full.path(), &buf)?)
+                } else {
+                    Some(DocsMask::new())
+                }
+            } else {
+                None
+            });
+        }
         let ticks_path = format!("{seg}.ticks");
         let ticks = if meta.files.contains(&ticks_path) {
             let full = dir.open_read(Path::new(&ticks_path))?;
@@ -142,6 +161,7 @@ impl SegmentReader {
             stored,
             norms,
             fastfields,
+            existence,
             ticks,
             mask,
         })
@@ -324,6 +344,13 @@ impl SegmentReader {
     /// fastfield 数值列（D6；无该列 → None）。
     pub fn fastfield(&self, field_id: u32) -> Option<&crate::formats::fastfield::FastFieldReader> {
         self.fastfields
+            .get(field_id as usize)
+            .and_then(|o| o.as_ref())
+    }
+
+    /// column_existence 位图（显式设置数值的 docs；M5b；无该列 → None）。
+    pub fn field_exists_docs(&self, field_id: u32) -> Option<&DocsMask> {
+        self.existence
             .get(field_id as usize)
             .and_then(|o| o.as_ref())
     }

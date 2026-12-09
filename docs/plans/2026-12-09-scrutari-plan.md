@@ -94,7 +94,9 @@
 ### M5 合并、清理与目录治理
 - [x] **M5a**：fastfields 数值 doc values（D6）：`formats/fastfield.rs`（FFType 5 类 + FFValue；**u32 族 BitPacker4x 单流、u64 族 lo/hi 双 u32 流**（bitpacking crate 仅 u32，BitPacker4x::BLOCK_LEN=128、compress/decompress/num_bits 均要求恰 128 输入 → 1024 块 = 8 chunk + 整块统一位宽 = 各 chunk 最大）；尾块逐字节 LEB128；`.ff{fid}` + FileKind::Fastfield）+ FieldFeatures.values/FieldMeta.ff_type + SegmentWriter::add_value（类型校验+稠密零值默认）+ SegmentReader::fastfield + WriterBatch::add_value + declare_field 透传 ff_type
 - **M5a 验收证据（2026-12-10）**：fastfield 单测 5/5（roundtrip 5 类型/多块+尾块/极端值/空列）+ 集成 2（roundtrip 含未设值 doc + 类型不匹配拒绝）；全量 `cargo test --workspace --all-features` = 93+10+6+4+3 全绿；clippy -D warnings = 0；fmt 通过
-- [ ] **M5b**：column_existence（per-field `.ex{fid}` roaring，仅数值 fastfield 字段精确支持；Query::FieldExists；Text 字段存在性 M6 SDK 层决策）
+- [x] **M5b**：column_existence：`.ex{fid}` roaring（字段有 ff 特征即写，空位图也写保持不变量；显式设置值的 docs 语义，含后续被删 doc → 查询层过滤）+ SegmentReader::field_exists_docs + `Query::FieldExists`（prepare 校验空字段；execute_segment 过滤 masked → DocListIterator，分数 0/freq 1，seek 幂等守卫与 TermLeaf 契约一致；Text 字段存在性 M6 SDK 层决策）
+- **M5b 副产关键修复（M4a 潜伏 bug）**：Conjunction lead 收敛缺陷——follower seek 前移 candidate 时 lead 从不回验/前移 → emit 的 doc lead 并不命中（M4a golden 语料恰好未触发该模式）。修复：candidate 任何变化时 lead/follower 双向收敛至不动点（finite docs 保证终止）+ seek 耗尽分支补 cur=None（耗尽契约）。全量 golden 回归绿
+- **M5b 验收证据（2026-12-10）**：search_m5 5/5（FieldExists 基础/And 交集（暴露并修复上述 Conjunction bug）/删除后排除/非 ff 字段空结果/段级位图直读）；全量 `cargo test --workspace --all-features` = 93+10+6+4+5+3 全绿；clippy -D warnings = 0；fmt 通过
 - [ ] **M5c**：MergeWriter（doc id 重映射 + live 过滤 + stored/norms/ticks/ff 逐 doc 重写 + postings 重编码）+ 合并策略 trait（TierPolicy/SizePolicy/DocsPolicy）+ IndexWriter::consolidate(policy)（commit_lock 互斥、两阶段 meta 提交、meta_guards/cleaner 复用）
 - [ ] **M5d**：ngram_similarity（查询文本 ngram 化 → MinMatch(terms, 阈值) 组合，阈值 = 命中 ngram 数 / 查询 ngram 总数）
 - [ ] 验收：删除后合并正确性（live doc 连续、term/doc/stored/norms 全对）+ 多轮写删合压 IO 稳定性（无文件泄漏）+ fastfield/existence roundtrip + 全量回归三件套
