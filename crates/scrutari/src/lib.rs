@@ -2,6 +2,7 @@
 //!
 //! 设计文档：`docs/design/2026-12-09-scrutari-design.md`。
 
+pub mod analysis;
 pub mod common;
 pub mod directory;
 pub mod error;

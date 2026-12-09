@@ -26,12 +26,19 @@
   - 备忘：stream-vbyte 0.3.2 在 aarch64 无 SIMD 后端，M2 编码微基准重估（备选自写 varint 块）
 
 ### M1 分析器（召回对齐基础）
-- [ ] Token/TokenStream trait + `raw`/`standard`（UAX#29 + NFC + lowercase + stopwords）
-- [ ] `ngram`（min/max、UTF8/Binary、start/end marker、granularity_prefix）、`delimiter`
-- [ ] `stemmer`（rust-stemmers 对齐 snowball 算法表）、`pipeline` 组合器（term/offset/increment 语义对齐）
-- [ ] `jieba`（feature `chinese`，CutForSearch 语义）
-- [ ] AnalyzerRegistry + serde 配置
+- [x] Token/TokenStream trait + `raw`/`standard`（UAX#29 + NFC + lowercase + stopwords）
+- [x] `ngram`（min/max、UTF8/Binary、start/end marker、preserve_original；granularity_prefix 为查询侧能力随 M4）
+- [x] `stemmer`（rust-stemmers 对齐 snowball 算法表）、`stopwords`、`pipeline` 组合器（iresearch 自顶向下遍历算法忠实移植，rollback 分支恒不触发已论证）
+- [x] `jieba`（feature `chinese`，jieba-rs 0.7.4 CutForSearch：2-gram→3-gram→全词，词典命中过滤，指针差取原文偏移）
+- [x] AnalyzerRegistry + serde 配置（raw/text/standard/ngram/delimiter/stopwords/stem/pipeline/jieba）
 - 验收：golden token 测试；英文语料与 iresearch text_token_stream 对拍（记录差异到 docs/analysis-diff.md）；中文分词输出与 jieba CutForSearch 对拍
+- 验收证据（2026-12-09）：
+  - `cargo test --workspace --all-features` → `test result: ok. 79 passed; 0 failed`（ngram 1-gram/2-gram/截断 UTF-8 金样移植自 iresearch 测试；jieba offsets/positions 金样；pipeline 三级组合与空产出 gap 语义）
+  - `cargo clippy --workspace --all-features --all-targets -- -D warnings` → exit 0
+  - `cargo fmt --all -- --check` → 通过
+  - 语义核对记录（源码级）：text=NFC→case→accent(NFD 去 NonspacingMark)→stopword→snowball，offsets=原 UTF-8 字节偏移；ngram=整输入滑窗+emit_original（窗口移动点发射 pending original）；delimiter 空段发射、首 token start=0；pipeline_inc=Σ各级首次 inc − 新鲜 reset 级数
+  - 关键设计演进：Token 增加 `inc` 字段（position = Σ 前序 inc − 1 首规则），使组合器完全对齐 iresearch increment 语义（stopwords 丢弃不占位、pipeline 空产出 gap 消失）
+  - 差异文档：docs/analysis-diff.md（UAX#29 vs ICU locale 词典、Turkish case、pipeline 近似项等 6 条）
 
 ### M2 段格式 v1：单段读写闭环（性能关键验证点）
 - [ ] 内存 invert：DocBuffer（HashMap<term, PostingBuf>）→ flush 单遍编码

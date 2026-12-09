@@ -20,6 +20,15 @@ stream-vbyte = "0.3"
 bitpacking = "0.9"
 memmap2 = "0.9"
 
+# 分析器
+unicode-segmentation = "1.12"
+unicode-normalization = "0.1"
+unicode-general-category = "0.6"
+rust-stemmers = "1.0"
+jieba-rs = "0.7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
 # 并发
 parking_lot = "0.12"
 
