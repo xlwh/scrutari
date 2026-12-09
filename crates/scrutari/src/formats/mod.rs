@@ -41,6 +41,8 @@ pub enum FileKind {
     Norms = 7,
     /// docs mask。
     Mask = 8,
+    /// per-doc tick 列。
+    Ticks = 9,
 }
 
 pub const HEADER_LEN: usize = 4 + 1 + 1 + 4;

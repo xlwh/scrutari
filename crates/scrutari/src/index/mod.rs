@@ -1,7 +1,13 @@
-//! 索引模块：字段特征、内存 invert 缓冲、段读写。
+//! 索引模块：字段特征、内存 invert 缓冲、段读写、索引级写入/读取（M3）。
 
+pub mod index_meta;
+pub mod index_reader;
+pub mod index_writer;
 pub mod segment_reader;
 pub mod segment_writer;
+
+pub use index_reader::{IndexReader, IndexState};
+pub use index_writer::{IndexOptions, IndexWriter, WriterBatch};
 
 use std::collections::HashMap;
 

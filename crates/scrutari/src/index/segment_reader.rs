@@ -33,9 +33,11 @@ pub struct SegmentReader {
     docs_slice: FileSlice,
     pos_slice: Option<FileSlice>,
     pay_slice: Option<FileSlice>,
-    stored: Option<StoredFieldsReader>,
+    stored: Option<parking_lot::Mutex<StoredFieldsReader>>,
     /// norms 切片（按 field id 下标）。
     norms: Vec<Option<FileSlice>>,
+    /// per-doc tick 列（u64 LE × doc_count；M3 删除语义依赖）。
+    ticks: Option<FileSlice>,
     mask: Option<DocsMask>,
 }
 
@@ -74,9 +76,12 @@ impl SegmentReader {
         } else {
             None
         };
-        let stored = if meta.files.iter().any(|f| f == &format!("{seg}.sf")) {
-            let slice = dir.open_read(Path::new(&format!("{seg}.sf")))?;
-            Some(StoredFieldsReader::open(&slice, verify)?)
+        let sf_name = format!("{seg}.sf");
+        let stored = if meta.files.contains(&sf_name) {
+            let slice = dir.open_read(Path::new(&sf_name))?;
+            Some(parking_lot::Mutex::new(StoredFieldsReader::open(
+                &slice, verify,
+            )?))
         } else {
             None
         };
@@ -91,7 +96,15 @@ impl SegmentReader {
                 None
             });
         }
-        let mask_path = format!("{seg}.mask");
+        let ticks_path = format!("{seg}.ticks");
+        let ticks = if meta.files.contains(&ticks_path) {
+            let full = dir.open_read(Path::new(&ticks_path))?;
+            let (s, e) = crate::formats::validate_file(&full, FileKind::Ticks, verify)?;
+            Some(full.slice(s, e)?)
+        } else {
+            None
+        };
+        let mask_path = format!("{seg}.mask.v{}", meta.version);
         let mask = if meta.files.contains(&mask_path) {
             let slice = dir.open_read(Path::new(&mask_path))?;
             let mut buf = vec![0u8; slice.len() as usize];
@@ -114,6 +127,7 @@ impl SegmentReader {
             pay_slice,
             stored,
             norms,
+            ticks,
             mask,
         })
     }
@@ -219,10 +233,10 @@ impl SegmentReader {
         ))
     }
 
-    /// 读取 doc 的 stored 字段。
-    pub fn stored(&mut self, doc: u32) -> Result<Option<StoredDoc>> {
-        match &mut self.stored {
-            Some(s) => s.get(doc),
+    /// 读取 doc 的 stored 字段（块缓存内部互斥，Arc 共享安全）。
+    pub fn stored(&self, doc: u32) -> Result<Option<StoredDoc>> {
+        match &self.stored {
+            Some(s) => s.lock().get(doc),
             None => Ok(None),
         }
     }
@@ -241,6 +255,19 @@ impl SegmentReader {
         let mut b = [0u8; 1];
         slice.read_at(doc as u64, &mut b)?;
         Ok(Some(b[0]))
+    }
+
+    /// 读取 doc 的写入 tick（M3 删除语义；无 ticks 列返回 None）。
+    pub fn tick(&self, doc: u32) -> Result<Option<u64>> {
+        let Some(slice) = &self.ticks else {
+            return Ok(None);
+        };
+        if doc >= self.meta.doc_count {
+            return Ok(None);
+        }
+        let mut b = [0u8; 8];
+        slice.read_at(doc as u64 * 8, &mut b)?;
+        Ok(Some(u64::from_le_bytes(b)))
     }
 
     /// 底层目录（index 层做 cleaner / 迁移用）。
@@ -406,7 +433,7 @@ mod tests {
     #[test]
     fn test_stored_and_norms() {
         let dir = MemoryDirectory::new();
-        let mut r = build_reader(&dir);
+        let r = build_reader(&dir);
         let fid = r.field_id("body").unwrap();
         let sd = r.stored(1).unwrap().unwrap();
         assert_eq!(sd.get(fid as u16).unwrap(), b"blue fox jumps");

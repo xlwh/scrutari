@@ -133,6 +133,34 @@ impl SegmentWriter {
         self.doc_count
     }
 
+    /// 取指定字段的 term postings doc 列表（未提交内存态，IndexWriter 删除语义用）。
+    pub fn field_buffer_docs(&self, field_id: u32, term: &[u8]) -> Option<Vec<u32>> {
+        let fbuf = self.fields.get(field_id as usize)?;
+        let pb = fbuf.terms.get(term)?;
+        Some(pb.docs.clone())
+    }
+
+    /// 重命名段（flush 前由 IndexWriter 分配段名）。
+    pub fn rename_segment(&mut self, name: &str) {
+        self.seg_name = name.to_string();
+    }
+
+    /// 将本地字段注册表扩展到全局注册表长度（延迟声明字段的段内对齐；
+    /// 本地按全局 id 顺序注册 → 本地下标 == 全局 id）。
+    pub fn ensure_fields(&mut self, global: &[FieldMeta]) {
+        while self.fields.len() < global.len() {
+            let f = &global[self.fields.len()];
+            let features = crate::index::FieldFeatures {
+                freq: true,
+                pos: f.pos,
+                offsets: f.offsets,
+                norms: f.norms,
+            };
+            self.field_or_register(&f.name, features)
+                .expect("ensure_fields: id alignment");
+        }
+    }
+
     /// flush 全部内容到目录；返回段元数据。
     pub fn finish(self, dir: &dyn Directory) -> Result<SegmentMeta> {
         assert!(self.cur_doc.is_none(), "finish with open doc");

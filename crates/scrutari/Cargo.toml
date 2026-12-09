@@ -17,6 +17,7 @@ memmap2.workspace = true
 zstd.workspace = true
 fst.workspace = true
 parking_lot.workspace = true
+arc-swap.workspace = true
 unicode-segmentation.workspace = true
 unicode-normalization.workspace = true
 unicode-general-category.workspace = true

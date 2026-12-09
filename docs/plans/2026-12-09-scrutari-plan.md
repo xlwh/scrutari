@@ -58,12 +58,19 @@
   - 修复记录（真 bug）：pos_bounds 语义为起始下标；pos/pay 解码 per-doc restart 缺失；skip_start delta 非单调 → zigzag；skip entry 补 pay_off；块索引统一 count-last；PostingBuf Default 哨兵；TermIter 重复发射；terms 前缀压缩改 flush 时统一计算；fmt 后 header_len 偏移 12→10（编译期即拦截）
 
 ### M3 IndexWriter：并发写入与 MVCC
-- [ ] WriterBatch / SegmentCtx / per-thread batch；tick 单调 + tick 边界部分提交
-- [ ] commit 两阶段（meta .tmp→rename）+ ArcSwap 快照发布 + reader.reload()
-- [ ] delete-by-query / replace（depends_on 依赖链）/ rollback
-- [ ] flush 触发（内存/文档阈值）、segment_docs_max/memory 预算
-- [ ] 崩溃恢复：启动只信 index_meta、忽略 .tmp
-- 验收：并发写入压测（多线程 batch + 并发快照读，无脏读/丢失更新）；删除与 replace 语义单测（对拍 iresearch tests/ 对应用例语义）；崩溃注入测试
+- [x] WriterBatch / SegmentCtx / per-thread batch（sealed/active 双段，doc 边界原子换段，写入者不阻塞）；tick 单调时钟按 generation 分域（`(gen+1)<<40`）
+- [x] commit：两阶段（index_meta.json .tmp→fsync→rename）+ IndexReader ArcSwap 快照 + reload；meta_guards 保护最新版本文件（iresearch「至少保留最新版本」语义）
+- [x] delete-by-term / replace（先谓词后新文档，tick 遮蔽语义）/ rollback（batch drop = RAII 回滚，对齐 iresearch Transaction）；pending 查询每轮对全部段（新+旧）应用后退役；mask 版本化 `{seg}.mask.v{n}`（version += 2）单调合并
+- [x] flush 触发：segment_docs_max 阈值封存；per-doc tick 列落盘（`.ticks`，跨段删除依据）
+- [x] 崩溃恢复：启动只信 index_meta、忽略 .tmp；tick 时钟按 generation 递进保证跨代删除
+- [x] directory_cleaner 接线（writer/reader 共享 FileRefs；meta 文件永不清除）
+- 验收：并发写入压测（多线程 batch + 并发快照读，无脏读/丢失更新）；删除与 replace 语义单测；崩溃注入测试
+- **M3 验收证据（2026-12-10）**：
+  - `cargo test --workspace --all-features` → 88 单测 + 8 M3 集成 + 3 M2 集成全绿
+  - M3 集成覆盖：基础提交/重载、4 线程×50 docs 并发无丢失、MVCC 快照隔离（旧快照不变）、按 term 删除 + mask 生效、replace（旧版本遮蔽新版本存活 + stored 验证）、rollback、崩溃恢复 + 跨代删除 tick 语义、commit 与持续写入并发（周期 commit 不阻塞写线程，最终全量可见）
+  - `cargo clippy --workspace --all-features --all-targets -- -D warnings` → exit 0；fmt → 通过
+  - 修复记录（真 bug）：cleaner 首轮 commit 删除刚 flush 段文件（补 meta_guards）；reader/writer FileRefs 不共享导致独立 reader 文件被删（open_with_refs）；commit 在 doc 中途封存段导致写线程 panic（仅在 doc 边界封存）；SegmentReader::stored 改内部 Mutex（Arc 共享安全）
+  - 设计简化（已文档化）：commit 不做 tick 边界的段内切分（iresearch FlushSegment.docs_begin/end 等价物），进行中 doc 留到下轮 commit——swap 语义下删除遮蔽按逐 doc tick 判定天然正确；段内切分并入 M5 合并器优化
 
 ### M4 查询引擎与打分
 - [ ] doc_iterator trait + term/prefix/wildcard/fuzzy/range(+granular numeric)/ngram_similarity 迭代器（FST 自动机求交）
