@@ -110,6 +110,12 @@ pub struct FieldBuf {
     pub norms: Vec<u8>,
     /// 特征。
     pub features: FieldFeatures,
+    /// 有 token 的文档数（BM25 idf）。
+    pub docs_with_field: u32,
+    /// 总出现次数（BM25 avg_len）。
+    pub total_term_freq: u64,
+    /// 最后一个计入 docs_with_field 的 doc（去重）。
+    last_counted_doc: u32,
 }
 
 impl FieldBuf {
@@ -119,6 +125,9 @@ impl FieldBuf {
             terms: HashMap::new(),
             norms: Vec::new(),
             features,
+            docs_with_field: 0,
+            total_term_freq: 0,
+            last_counted_doc: u32::MAX,
         }
     }
 
@@ -126,6 +135,11 @@ impl FieldBuf {
     pub fn add_token(&mut self, doc: u32, term: &[u8], token: &crate::analysis::Token) {
         let with_pos = self.features.pos || self.features.offsets;
         let need_off = self.features.offsets;
+        if self.last_counted_doc != doc {
+            self.docs_with_field += 1;
+            self.last_counted_doc = doc;
+        }
+        self.total_term_freq += 1;
         let buf = self.terms.entry(term.to_vec()).or_default();
         let position = if with_pos { Some(token.position) } else { None };
         let offsets = if need_off {

@@ -270,6 +270,41 @@ impl SegmentReader {
         Ok(Some(u64::from_le_bytes(b)))
     }
 
+    /// 字段统计：(docs_with_field, total_term_freq)（BM25 idf/avg_len）。
+    pub fn field_stats(&self, field_id: u32) -> (u32, u64) {
+        match self.meta.field(field_id) {
+            Some(f) => (f.docs_with_field, f.total_term_freq),
+            None => (0, 0),
+        }
+    }
+
+    /// 字段是否有 positions。
+    pub fn field_meta_pos(&self, field_id: u32) -> bool {
+        self.meta.field(field_id).map(|f| f.pos).unwrap_or(false)
+    }
+
+    /// 字段是否有 offsets。
+    pub fn field_meta_offsets(&self, field_id: u32) -> bool {
+        self.meta
+            .field(field_id)
+            .map(|f| f.offsets)
+            .unwrap_or(false)
+    }
+
+    /// postings 三流切片（查询层构造叶子迭代器用）。
+    pub fn postings_slices(&self) -> (&FileSlice, Option<&FileSlice>, Option<&FileSlice>) {
+        (
+            &self.docs_slice,
+            self.pos_slice.as_ref(),
+            self.pay_slice.as_ref(),
+        )
+    }
+
+    /// doc 是否被 docs_mask 遮蔽。
+    pub fn is_masked(&self, doc: u32) -> bool {
+        self.mask.as_ref().map(|m| m.contains(doc)).unwrap_or(false)
+    }
+
     /// 底层目录（index 层做 cleaner / 迁移用）。
     pub fn directory(&self) -> &dyn Directory {
         self.dir.as_ref()

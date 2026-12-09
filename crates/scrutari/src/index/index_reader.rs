@@ -79,13 +79,23 @@ impl IndexReader {
             for f in &entry.files {
                 guards.push(cleaner.guard(f.clone()));
             }
+            // 段自述 meta（字段统计权威：docs_with_field/total_term_freq）
+            let seg_json = {
+                let seg_meta_name = format!("{}.meta.json", entry.name);
+                let slice = dir.open_read(std::path::Path::new(&seg_meta_name))?;
+                let mut buf = vec![0u8; slice.len() as usize];
+                if !buf.is_empty() {
+                    slice.read_at(0, &mut buf)?;
+                }
+                SegmentMeta::from_json(&buf)?
+            };
             let smeta = SegmentMeta {
                 name: entry.name.clone(),
                 doc_count: entry.doc_count,
                 live_doc_count: entry.live_doc_count,
                 version: entry.version,
                 files: entry.files.clone(),
-                fields: meta.fields.clone(),
+                fields: seg_json.fields,
             };
             segments.push(Arc::new(SegmentReader::open(dir, smeta, false)?));
         }

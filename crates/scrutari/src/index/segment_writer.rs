@@ -304,13 +304,17 @@ impl SegmentWriter {
                         .find(|(_, &v)| v == fid as u32)
                         .map(|(k, _)| k.clone())
                         .unwrap_or_default();
-                    FieldMeta::new(
-                        fid as u32,
-                        name,
-                        f.features.pos,
-                        f.features.offsets,
-                        f.features.norms,
-                    )
+                    FieldMeta {
+                        docs_with_field: f.docs_with_field,
+                        total_term_freq: f.total_term_freq,
+                        ..FieldMeta::new(
+                            fid as u32,
+                            name,
+                            f.features.pos,
+                            f.features.offsets,
+                            f.features.norms,
+                        )
+                    }
                 })
                 .collect(),
         };

@@ -8,5 +8,6 @@ pub mod directory;
 pub mod error;
 pub mod formats;
 pub mod index;
+pub mod search;
 
 pub use error::{Result, ScrutariError};

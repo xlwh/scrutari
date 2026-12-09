@@ -15,6 +15,12 @@ pub struct FieldMeta {
     pub offsets: bool,
     /// 是否有 norms 列。
     pub norms: bool,
+    /// 该字段有 token 的文档数（BM25 idf 用）。
+    #[serde(default)]
+    pub docs_with_field: u32,
+    /// 该字段总 token 出现次数（BM25 avg_len 用）。
+    #[serde(default)]
+    pub total_term_freq: u64,
 }
 
 impl FieldMeta {
@@ -26,6 +32,8 @@ impl FieldMeta {
             pos,
             offsets,
             norms,
+            docs_with_field: 0,
+            total_term_freq: 0,
         }
     }
 }

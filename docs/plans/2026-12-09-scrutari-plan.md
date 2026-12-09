@@ -72,13 +72,14 @@
   - 修复记录（真 bug）：cleaner 首轮 commit 删除刚 flush 段文件（补 meta_guards）；reader/writer FileRefs 不共享导致独立 reader 文件被删（open_with_refs）；commit 在 doc 中途封存段导致写线程 panic（仅在 doc 边界封存）；SegmentReader::stored 改内部 Mutex（Arc 共享安全）
   - 设计简化（已文档化）：commit 不做 tick 边界的段内切分（iresearch FlushSegment.docs_begin/end 等价物），进行中 doc 留到下轮 commit——swap 语义下删除遮蔽按逐 doc tick 判定天然正确；段内切分并入 M5 合并器优化
 
-### M4 查询引擎与打分
-- [ ] doc_iterator trait + term/prefix/wildcard/fuzzy/range(+granular numeric)/ngram_similarity 迭代器（FST 自动机求交）
-- [ ] conjunction/disjunction（1/2/小/堆/位图窗口）/min_match/exclusion/all/column_existence
-- [ ] phrase（位置匹配 + offsets/payload）；nested（P2 可延至 M6）
-- [ ] BM25（公式与 norm 语义对齐 iresearch，BM1/BM15/BM25 变体）/TFIDF/boost；stats 收集
-- [ ] Block-Max WAND（term block-max + root pivot）+ TopKCollector/CountCollector
-- 验收：golden 正确性（每类查询 vs brute-force，结果集 + 分数序 100% 一致，进 CI）；WAND 开/关结果一致性；BM25 公式对拍 iresearch
+### M4 查询引擎与打分 ⏳ 进行中（2026-12-10；M4a ✅ → M4b 多词/短语 → M4c WAND+fastfields）
+- [x] **M4a**：doc_iterator trait（advance/seek/freq/positions/offsets/score/size_hint）+ TermLeaf（live 过滤 + seek 复用底层定位）/AllIterator/EmptyIterator；Conjunction（cost 排序 lead + converge）/Disjunction（最小堆）/MinMatch/Exclusion/Boost
+- [x] **M4a**：BM25（Lucene 同形 idf=`ln(1+(N-n+0.5)/(n+0.5))`，k1=1.2 b=0.75，norm 字节=量化长度）/TFIDF/None；stats（docs_with_field/total_term_freq 进 FieldMeta+段自述 meta，IndexReader 用段自述 fields）
+- [x] **M4a**：search() 入口（per-segment 执行 + TopK 归并，score 降序）；prepare 校验
+- [x] **M4a 验收**：golden 5/5（term 结果集+分数序、And/Or/Not vs brute-force、删除文档排除、缺失 term/field、BM25 测试内独立重算 |diff|<1e-4）；clippy 0；全量回归绿
+- [ ] M4b：prefix/wildcard/fuzzy/range(+granular numeric)/ngram_similarity 迭代器（FST 自动机求交）；phrase（位置匹配）；terms/min_match 查询/column_existence
+- [ ] M4c：WAND（term block-max + root pivot）+ TopKCollector/CountCollector 优化；fastfields（packed ints 数值 doc values）
+- [ ] M4 验收（M4b/c 后）：每类查询 golden vs brute-force；WAND 开/关一致性
 
 ### M5 合并、清理与目录治理
 - [ ] MergeWriter（doc id 重映射、过滤已删、列直拷）+ 内置合并策略（tier/size/docs）+ 可插拔 trait
