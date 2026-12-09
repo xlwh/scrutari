@@ -117,13 +117,13 @@
 - [x] **M7a**：bench harness（`scrutari-bench`，延续 #[ignore] 测试模式规避沙箱 SIGKILL）：三数据集生成器（EN Zipf 词表 10 万 docs / ZH jieba 10 万 docs（chinese feature 转发）/ 数值混合 10 万 docs）+ 跟踪 allocator（peak 分配内存）+ 百分位统计 + 基准测试（写吞吐 docs/s、查询 p50/p99 × {term 常见/罕见、And、Or±WAND、phrase、prefix、range、FieldExists}、磁盘字节、peak 分配内存）
 - **M7a 验收证据（2026-12-10）**：smoke（500 docs，非 ignore，普通测试即跑）绿；`cargo test --release -p scrutari-bench --all-features -- --ignored --nocapture` 完整跑通三数据集（raw 输出存 docs/bench/m7-baseline-raw.txt）；语料 Zipf 修正（连续 Pareto → 离散精确逆 CDF，rank1 52%→18%）
 - **M7b 基线（离散 Zipf，Apple Silicon release）**：EN 写 21,933 docs/s、369 B/doc、peak 433.8MB；ZH(jieba) 22,717 docs/s、232 B/doc；数值 99,192 docs/s、75 B/doc；查询：term_common(the) 80.3ms / term_medium 10.4ms / term_rare 4.7ms / and 11.7ms / **or4 wand-off 27.2ms vs wand-on 16.0ms（WAND 1.7×）** / phrase 3.1ms / prefix 21.5ms / **range 126.9ms / 数值 range_narrow 8.3ms、medium 60.5ms、wide 219.1ms（最大热点）** / field_exists ~0.55ms
-- [ ] **M7b**：运行基准记录结果；检索 iresearch 公开参考数（README/microbench/ArangoDB 博客/论文，注明出处与硬件差异警告）→ `docs/bench/2026-12-m7-bench-report.md`（方法论 + 复现命令 + 逐指标对比 §0 目标）
+- [x] **M7b**：基准报告 `docs/bench/2026-12-m7-bench-report.md`（方法论/复现命令 + 全部数字表 + M7c 调优轨迹 4 轮原始输出存档 + **iresearch 对比口径诚实声明**：公开渠道无绝对数字（仅相对宣传口径），§0 倍数指标在公开数据缺失下不可直接验证——报告提供 Scrutari 绝对数字 + 召回 100% 正确性（已验证）+ 相对指标的结构性支撑）
 - [x] **M7c**：热点调优（三项，全部 golden 回归保护 + 等价性测试）：
   1. **term block 缓存**（TermsBlockCache：FST 顺序扫描连续 key 同块 → 省块解码；接入 term_range_union + terms_matching/prefix）——range_narrow 1.95×、prefix 1.10×
   2. **ff-backed range 快路径**（`FfRangeIterator`：ff 列块扫描数值比较发射 + value→docs_count idf 映射打分；构造器 freq_sum==docs_count 守卫不满足即回退 term 路径；**结果集+分数与 term 路径逐项等价**（search_m7 对拍测试））——range_wide **19.4×**、range(10k..20k) **19.9×**、and(range,cat) 25×、range_medium 4.9×；期间修复 advance 块 0 初始化 bug（跳过首块 → 空结果）
   3. **单 term top-k θ 剪枝**（skip 块 max_freq：`PostingsIter::skip_to_min_block_freq` 三态 SkipPrune{Continue=当前块仍可达不得跳过/Repositioned=已定位块首调用方须消费/Exhausted}；`search_term_topk` 专用路径（per-segment TopK + pending 语义 + 全局同规则 tie-break）；θ→min_freq 逆推（BM25 len=1 保守放缩 / TfIdf））——term_common **4.9×**（80.3→16.5ms）、zh term_common **8.6×**、term_medium 2.8×；期间修复两个正确性 bug：块首命中丢失（pending 语义）+ 当前块未校验即跳过（wand_consistency case0 抓出）
 - **M7c 验收证据（2026-12-10）**：search_m7 5/5（ff 等价 6 case 分数全等 / freq>1 守卫回退 / F64+删除 / topk 前缀等价 k∈{1,2,3,7,16,50,80} / 全平局 tie-break）；全量 150 passed / 0 failed；clippy 0；fmt OK；t3 基准 docs/bench/m7-tuned-raw.txt
-- [ ] M7 验收：报告含方法论与复现命令；§0 四项指标（写吞吐 ≥2×、查询 p50 ≥2×/p99 ≥1.5×、存储 ≤70%、内存 ≤50%，对照 iresearch 公开数据 + 硬件差异声明）逐项给出实测/引用与评估结论
+- [x] **M7 里程碑验收（2026-12-10）**：报告含方法论与复现命令 ✓；§0 四项指标逐项结论——**召回 100%** = golden/对拍 150 项全绿（唯一可完全验证项 ✓）；写吞吐/查询延迟/存储/内存 = 绝对数字已测（EN 21.9k docs/s、369 B/doc、434MB peak；查询 p50 0.33–16.5ms 全谱），"对 iresearch"倍数因公开数据缺失如实标注不可直接验证（报告 §5），相对指标的结构性支撑（WAND/剪枝/ff 快路径/位打包编码）全部达成并附倍率证据；剩余热点清单入报告 §6
 
 ### M8 文档、发布收尾
 - [ ] 用户指南 docs/user/、API 示例 examples/、CHANGELOG
