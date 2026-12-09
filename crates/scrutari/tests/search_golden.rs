@@ -195,6 +195,7 @@ fn test_golden_term_query() {
         &SearchOptions {
             top_k: 100,
             scorer: scrutari::search::scorer::ScorerKind::Bm25,
+            use_wand: false,
         },
     )
     .unwrap();
@@ -252,6 +253,7 @@ fn hits_for_pk(reader: &scrutari::index::IndexReader, pk: &str) -> f32 {
         &SearchOptions {
             top_k: 100,
             scorer: scrutari::search::scorer::ScorerKind::Bm25,
+            use_wand: false,
         },
     )
     .unwrap();
@@ -454,4 +456,91 @@ fn test_golden_missing_term_and_field() {
     )
     .unwrap();
     assert!(hits.is_empty());
+}
+
+#[test]
+fn test_wand_consistency() {
+    // use_wand 开/关：结果集 + 分数完全一致（含多段、删除过滤、并列分数平局）
+    let (_w, r) = build_index();
+    let cases: Vec<Query> = vec![
+        Query::Term {
+            field: "body".into(),
+            term: b"fox".to_vec(),
+            boost: 1.0,
+        },
+        Query::Terms {
+            field: "body".into(),
+            terms: vec![b"fox".to_vec(), b"dog".to_vec(), b"brown".to_vec()],
+        },
+        Query::Or(vec![
+            Query::Term {
+                field: "body".into(),
+                term: b"fox".to_vec(),
+                boost: 1.0,
+            },
+            Query::Term {
+                field: "body".into(),
+                term: b"quick".to_vec(),
+                boost: 1.0,
+            },
+            Query::Term {
+                field: "body".into(),
+                term: b"river".to_vec(),
+                boost: 1.0,
+            },
+            Query::Term {
+                field: "body".into(),
+                term: b"lazy".to_vec(),
+                boost: 1.0,
+            },
+        ]),
+        Query::Or(vec![
+            Query::Term {
+                field: "body".into(),
+                term: b"the".to_vec(),
+                boost: 1.0,
+            },
+            Query::Term {
+                field: "body".into(),
+                term: b"over".to_vec(),
+                boost: 1.0,
+            },
+        ]),
+    ];
+    for (i, q) in cases.iter().enumerate() {
+        for k in [1usize, 2, 3, 5, 100] {
+            let p = prepare(q).unwrap();
+            let off = search(
+                &r.snapshot(),
+                &p,
+                &SearchOptions {
+                    top_k: k,
+                    scorer: scrutari::search::scorer::ScorerKind::Bm25,
+                    use_wand: false,
+                },
+            )
+            .unwrap();
+            let on = search(
+                &r.snapshot(),
+                &p,
+                &SearchOptions {
+                    top_k: k,
+                    scorer: scrutari::search::scorer::ScorerKind::Bm25,
+                    use_wand: true,
+                },
+            )
+            .unwrap();
+            assert_eq!(off.len(), on.len(), "case {i} k={k} 数量一致");
+            for (a, b) in off.iter().zip(on.iter()) {
+                assert_eq!(a.segment, b.segment, "case {i} k={k} segment");
+                assert_eq!(a.doc, b.doc, "case {i} k={k} doc");
+                assert!(
+                    (a.score - b.score).abs() < 1e-6,
+                    "case {i} k={k} 分数: {} vs {}",
+                    a.score,
+                    b.score
+                );
+            }
+        }
+    }
 }

@@ -4,6 +4,7 @@ pub mod automaton;
 pub mod iterator;
 pub mod multi;
 pub mod scorer;
+pub mod wand;
 
 use crate::error::{Result, ScrutariError};
 use crate::formats::terms::TermMeta;
@@ -83,6 +84,8 @@ pub struct SearchOptions {
     pub top_k: usize,
     /// 打分器。
     pub scorer: ScorerKind,
+    /// Or-of-terms 查询走 WAND pivot 剪枝（结果与关闭一致，仅 BM25）。
+    pub use_wand: bool,
 }
 
 impl Default for SearchOptions {
@@ -90,6 +93,7 @@ impl Default for SearchOptions {
         SearchOptions {
             top_k: 10,
             scorer: ScorerKind::Bm25,
+            use_wand: false,
         }
     }
 }
@@ -196,6 +200,20 @@ pub fn search(
     prepared: &PreparedQuery,
     opts: &SearchOptions,
 ) -> Result<Vec<Hit>> {
+    if opts.use_wand {
+        if let Some(terms_by_seg) = wand::wand_applicable(state, &prepared.query, opts.scorer) {
+            let field = match &prepared.query {
+                Query::Term { field, .. } => field.clone(),
+                Query::Terms { field, .. } => field.clone(),
+                Query::Or(subs) => match subs.first() {
+                    Some(Query::Term { field, .. }) => field.clone(),
+                    _ => unreachable!("wand_applicable 已校验"),
+                },
+                _ => unreachable!("wand_applicable 已校验"),
+            };
+            return wand::wand_search(state, terms_by_seg, &field, opts);
+        }
+    }
     let mut hits: Vec<Hit> = Vec::new();
     for (seg_idx, seg) in state.segments().iter().enumerate() {
         let mut it = execute_segment(seg, &prepared.query, opts.scorer)?;

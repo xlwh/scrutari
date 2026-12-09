@@ -134,7 +134,12 @@ impl<'a> TermLeaf<'a> {
 
 impl<'a> DocIterator for TermLeaf<'a> {
     fn advance(&mut self) -> Option<DocId> {
-        let (doc, freq) = self.next_alive()?;
+        // 耗尽契约：doc() 须返回 u32::MAX（WAND retain 依赖）
+        let Some((doc, freq)) = self.next_alive() else {
+            self.cur = None;
+            self.freq = 0;
+            return None;
+        };
         self.cur = Some(doc);
         self.freq = freq;
         Some(doc)
@@ -208,6 +213,7 @@ pub struct AllIterator<'a> {
     reader: &'a SegmentReader,
     next_doc: DocId,
     scorer_value: f32,
+    exhausted: bool,
 }
 
 impl<'a> AllIterator<'a> {
@@ -217,6 +223,7 @@ impl<'a> AllIterator<'a> {
             reader,
             next_doc: 0,
             scorer_value,
+            exhausted: false,
         }
     }
 }
@@ -226,6 +233,7 @@ impl<'a> DocIterator for AllIterator<'a> {
         loop {
             let doc = self.next_doc;
             if doc >= self.reader.doc_count() {
+                self.exhausted = true;
                 return None;
             }
             self.next_doc += 1;
@@ -241,7 +249,11 @@ impl<'a> DocIterator for AllIterator<'a> {
     }
 
     fn doc(&self) -> DocId {
-        self.next_doc.saturating_sub(1)
+        if self.exhausted {
+            u32::MAX
+        } else {
+            self.next_doc.saturating_sub(1)
+        }
     }
 
     fn score(&self) -> f32 {
@@ -277,11 +289,13 @@ impl Ord for HeapNode {
     }
 }
 
-/// disjunction（k 路并集，最小堆驱动；score = Σ 子分）。
+/// disjunction（k 路并集，最小堆驱动；score = Σ 命中子分）。
 pub struct Disjunction<'a> {
     subs: Vec<Box<dyn DocIterator + Send + 'a>>,
     heap: BinaryHeap<HeapNode>,
     cur: Option<DocId>,
+    /// advance 时捕获的合成分数（命中子迭代器推进走之后仍可读）。
+    last_score: f32,
 }
 
 impl<'a> Disjunction<'a> {
@@ -297,40 +311,42 @@ impl<'a> Disjunction<'a> {
             subs,
             heap,
             cur: None,
+            last_score: 0.0,
         }
     }
 }
 
 impl<'a> DocIterator for Disjunction<'a> {
     fn advance(&mut self) -> Option<DocId> {
-        // 取堆顶（最小 doc），合并所有同 doc 的子迭代器
-        let top = self.heap.pop()?;
+        // 取堆顶（最小 doc），合并所有同 doc 的子迭代器；耗尽契约 doc()=u32::MAX。
+        // 关键：先捕获各命中子分数再推进（推进后 doc() 已越过 cur，无法回读）。
+        let Some(top) = self.heap.pop() else {
+            self.cur = None;
+            self.last_score = 0.0;
+            return None;
+        };
         let doc = top.doc;
-        loop {
-            if let Some(next) = self.subs[top.idx].advance() {
-                self.heap.push(HeapNode {
-                    doc: next,
-                    idx: top.idx,
-                });
-            }
-            // 继续弹出其他同 doc 子迭代器
-            let Some(peek) = self.heap.peek() else { break };
-            if peek.doc != doc {
-                break;
-            }
+        let mut score = self.subs[top.idx].score();
+        // top 只推进一次（经典 disjunction 结构；循环体内不得重复推进 top）
+        if let Some(next) = self.subs[top.idx].advance() {
+            self.heap.push(HeapNode {
+                doc: next,
+                idx: top.idx,
+            });
+        }
+        // 合并其余同 doc 节点：先捕分再推进
+        while self.heap.peek().is_some_and(|n| n.doc == doc) {
             let node = self.heap.pop().unwrap();
+            score += self.subs[node.idx].score();
             if let Some(next) = self.subs[node.idx].advance() {
                 self.heap.push(HeapNode {
                     doc: next,
                     idx: node.idx,
                 });
             }
-            let Some(peek2) = self.heap.peek() else { break };
-            if peek2.doc != doc {
-                break;
-            }
         }
         self.cur = Some(doc);
+        self.last_score = score;
         Some(doc)
     }
 
@@ -350,14 +366,8 @@ impl<'a> DocIterator for Disjunction<'a> {
     }
 
     fn score(&self) -> f32 {
-        // Σ 当前 doc 命中的子迭代器分数
-        let mut s = 0.0;
-        for it in &self.subs {
-            if it.doc() == self.cur.unwrap_or(u32::MAX) {
-                s += it.score();
-            }
-        }
-        s
+        // advance 时捕获的合成（Σ 命中子分）；推进后子迭代器 doc 已越界不可回读
+        self.last_score
     }
 
     fn size_hint(&self) -> u64 {
@@ -398,6 +408,7 @@ impl<'a> DocIterator for Conjunction<'a> {
         let lead = &mut self.subs[0];
         let Some(mut candidate) = lead.advance() else {
             self.done = true;
+            self.cur = None;
             return None;
         };
         'outer: loop {
@@ -411,6 +422,7 @@ impl<'a> DocIterator for Conjunction<'a> {
                     }
                     None => {
                         self.done = true;
+                        self.cur = None;
                         return None;
                     }
                 }
@@ -428,6 +440,7 @@ impl<'a> DocIterator for Conjunction<'a> {
         let lead = &mut self.subs[0];
         let Some(mut candidate) = lead.seek(target) else {
             self.done = true;
+            self.cur = None;
             return None;
         };
         'outer: loop {
@@ -495,7 +508,10 @@ impl<'a> Exclusion<'a> {
 impl<'a> DocIterator for Exclusion<'a> {
     fn advance(&mut self) -> Option<DocId> {
         loop {
-            let doc = self.incl.advance()?;
+            let Some(doc) = self.incl.advance() else {
+                self.cur = None;
+                return None;
+            };
             // excl 已越过 doc 则无须 seek
             if self.excl.doc() == doc || self.excl.seek(doc) == Some(doc) {
                 continue;
@@ -512,7 +528,11 @@ impl<'a> DocIterator for Exclusion<'a> {
         };
         loop {
             if self.excl.doc() == doc || self.excl.seek(doc) == Some(doc) {
-                doc = self.incl.advance()?;
+                let Some(next) = self.incl.advance() else {
+                    self.cur = None;
+                    return None;
+                };
+                doc = next;
                 continue;
             }
             self.cur = Some(doc);

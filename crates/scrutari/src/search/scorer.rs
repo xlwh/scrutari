@@ -63,6 +63,11 @@ impl TermScorer {
         }
     }
 
+    /// WAND 上界：`idf * (k1 + 1) * boost`（分母恒 ≥ tf → 比值 < k1+1，安全上界）。
+    pub fn upper_bound(&self) -> f32 {
+        self.idf * (BM25_K1 + 1.0) * self.boost
+    }
+
     /// 计算当前 doc 分数。
     pub fn score(&self, reader: &SegmentReader, field_id: u32, freq: u32, doc: u32) -> f32 {
         let tf = freq as f32;

@@ -111,6 +111,7 @@ fn run(reader: &scrutari::index::IndexReader, q: &Query) -> Vec<&'static str> {
         &SearchOptions {
             top_k: 100,
             scorer: ScorerKind::Bm25,
+            use_wand: false,
         },
     )
     .unwrap();

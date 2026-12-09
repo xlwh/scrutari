@@ -81,9 +81,15 @@
 - [x] **M4b 验收**：golden 4/4 vs brute-force（prefix/wildcard/fuzzy/range+granular/phrase/terms/min_match 全一致）；clippy 0；全量绿（88+8+5+4+3）
 - [ ] column_existence → 移至 M5（需 per-field 存在性列，随 docvalues 落地）
 - [ ] ngram_similarity → 移至 M5（MinMatch(ngram terms) 组合，随合并/清理批次落地）
-- [ ] M4c：WAND（经典 pivot + per-iterator 上界；block-max 细化随 skip norm 界并入 M7）+ TopKCollector/CountCollector
-- [ ] fastfields（packed ints 数值 doc values）→ **范围调整：移至 M5**（与 column_existence 存在性列同批实现，消费方为 M4c→M5 的 range 加速与 M6 SDK；设计文档 D6 不变）
-- [ ] M4 验收（M4b/c 后）：每类查询 golden vs brute-force；WAND 开/关一致性
+- [x] **M4c**：WAND（经典 pivot：**前缀和**累加 UB=idf×(k1+1)，pivot 之前 doc 分数 < θ 的安全跳过保证）+ TopK 最小堆（θ=第 k 名分数，平局保留 doc 小者与 sort+truncate 一致）；`SearchOptions.use_wand` 分派（仅 Or-of-terms + BM25；TfIdf 无安全上界回退普通路径）；block-max 细化随 skip norm 界并入 M7
+- [x] fastfields（packed ints 数值 doc values）→ **范围调整：移至 M5**（与 column_existence 存在性列同批实现，消费方为 range 加速与 M6 SDK；设计文档 D6 不变）
+- [x] **M4c 验收**：WAND 开/关一致性 golden（4 查询 × 5 个 k 值 × segment/doc/分数全等）+ 全量回归绿
+- **M4c 验收证据（2026-12-10）**：`cargo test --workspace --all-features` → 88 单测 + 8 M3 + 6 golden(含 wand 一致性) + 4 M4b + 3 M2 全绿；clippy -D warnings = 0；fmt 通过
+- **M4 期间修复的关键缺陷（查询引擎契约级）**：
+  1. **迭代器耗尽契约**：TermLeaf/All/Disjunction/Conjunction/Exclusion 耗尽后 doc() 仍返回旧 doc → 统一为耗尽后 doc()=u32::MAX（WAND retain 依赖此不变量；曾致 WAND 死循环，guard panic 定位）
+  2. **Disjunction 分数捕获**：advance 先推进后取分 → 子迭代器已越过 cur，score 恒 0 → 改为「先捕获 Σ 命中子分再推进」（last_score）
+  3. **Disjunction 循环结构**：merge 循环体内重复执行 top 推进 → 同 doc 多节点时 top 被二次推进 + 堆出现重复节点 → 修正为 top 仅推进一次的经典结构（调试输出实证：堆出现 (2,0)+(1,0) 双 fox 节点）
+  4. **WAND pivot 累加方向**：后缀累加无安全跳过保证（case3 丢文档）→ 改前缀累加（Σ_{i<p} UB < θ 最小性）
 
 ### M5 合并、清理与目录治理
 - [ ] MergeWriter（doc id 重映射、过滤已删、列直拷）+ 内置合并策略（tier/size/docs）+ 可插拔 trait
