@@ -265,6 +265,48 @@ pub struct TermLeaf<'a> {
 }
 
 impl<'a> TermLeaf<'a> {
+    /// θ 剪枝（M7c 单 term top-k）：三态结果透传（Continue = 当前块仍可达，
+    /// 正常继续；Repositioned = 已定位待处理 doc，调用方须消费——块首命中
+    /// 不得丢失；Exhausted = 剩余不可能达标）。重定位项经 live 过滤。
+    pub fn prune_to_min_freq(
+        &mut self,
+        min_freq: u32,
+    ) -> crate::error::Result<crate::formats::postings::SkipPrune> {
+        let cur = self.cur.unwrap_or(0);
+        match self.it.skip_to_min_block_freq(cur, min_freq)? {
+            crate::formats::postings::SkipPrune::Continue => {
+                Ok(crate::formats::postings::SkipPrune::Continue)
+            }
+            crate::formats::postings::SkipPrune::Repositioned(doc, freq) => {
+                let mut doc = doc;
+                let mut f = freq;
+                loop {
+                    if !self.live_only || !self.reader.is_masked(doc) {
+                        self.cur = Some(doc);
+                        self.freq = f;
+                        return Ok(crate::formats::postings::SkipPrune::Repositioned(doc, f));
+                    }
+                    match self.it.advance() {
+                        Some((d, fr)) => {
+                            doc = d;
+                            f = fr;
+                        }
+                        None => {
+                            self.cur = None;
+                            self.freq = 0;
+                            return Ok(crate::formats::postings::SkipPrune::Exhausted);
+                        }
+                    }
+                }
+            }
+            crate::formats::postings::SkipPrune::Exhausted => {
+                self.cur = None;
+                self.freq = 0;
+                Ok(crate::formats::postings::SkipPrune::Exhausted)
+            }
+        }
+    }
+
     /// 创建 term 叶子迭代器（term 须存在；否则用 [`SegmentReader::term_info`] 先判）。
     pub fn new(
         reader: &'a SegmentReader,

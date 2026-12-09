@@ -11,7 +11,6 @@ pub struct TrackingAlloc {
 }
 
 impl TrackingAlloc {
-
     /// 历史峰值分配字节。
     pub fn peak(&self) -> i64 {
         self.peak.load(Ordering::Relaxed)
@@ -19,7 +18,8 @@ impl TrackingAlloc {
 
     /// 重置峰值基线（阶段前调用）。
     pub fn reset_peak(&self) {
-        self.peak.store(self.current.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.peak
+            .store(self.current.load(Ordering::Relaxed), Ordering::Relaxed);
     }
 }
 
@@ -27,7 +27,9 @@ unsafe impl GlobalAlloc for TrackingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let p = System.alloc(layout);
         if !p.is_null() {
-            let cur = self.current.fetch_add(layout.size() as i64, Ordering::Relaxed)
+            let cur = self
+                .current
+                .fetch_add(layout.size() as i64, Ordering::Relaxed)
                 + layout.size() as i64;
             self.peak.fetch_max(cur, Ordering::Relaxed);
         }
@@ -35,7 +37,8 @@ unsafe impl GlobalAlloc for TrackingAlloc {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        self.current.fetch_sub(layout.size() as i64, Ordering::Relaxed);
+        self.current
+            .fetch_sub(layout.size() as i64, Ordering::Relaxed);
         System.dealloc(ptr, layout)
     }
 

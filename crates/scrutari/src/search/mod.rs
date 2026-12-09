@@ -281,6 +281,13 @@ pub fn search(
             return wand::wand_search(state, terms_by_seg, &field, opts);
         }
     }
+    // M7c：单 term top-k 专用路径（skip 块 max_freq θ 剪枝）；
+    // top_k=MAX（全量收集）或无打分语义时走通用路径。
+    if opts.top_k != usize::MAX && opts.scorer != ScorerKind::None {
+        if let Query::Term { field, term, boost } = &prepared.query {
+            return search_term_topk(state, field, term, *boost, opts);
+        }
+    }
     let mut hits: Vec<Hit> = Vec::new();
     for (seg_idx, seg) in state.segments().iter().enumerate() {
         let mut it = execute_segment(seg, &prepared.query, opts.scorer)?;
@@ -303,6 +310,125 @@ pub fn search(
     });
     hits.truncate(opts.top_k);
     Ok(hits)
+}
+
+/// 单 term top-k 专用路径（M7c）：per-segment TopK + skip 块 max_freq θ 剪枝。
+///
+/// 与通用路径结果完全一致：per-segment top-k（并列保留 doc 小者，与全局
+/// sort 的 (segment, doc) tie-break 一致）+ 全局同规则排序截断。
+fn search_term_topk(
+    state: &IndexState,
+    field: &str,
+    term: &[u8],
+    boost: f32,
+    opts: &SearchOptions,
+) -> Result<Vec<Hit>> {
+    let mut hits: Vec<Hit> = Vec::new();
+    for (seg_idx, seg) in state.segments().iter().enumerate() {
+        let Some(fid) = seg.meta().field_by_name(field).map(|f| f.id) else {
+            continue;
+        };
+        let Some(meta) = seg.term_info(fid, term)? else {
+            continue;
+        };
+        let sc = TermScorer::new(seg, fid, meta.docs_count, opts.scorer, boost);
+        let mut leaf = TermLeaf::new(
+            seg,
+            fid,
+            meta,
+            Box::new(move |freq, doc| sc.score(seg, fid, freq, doc)),
+            true,
+        );
+        let mut local = wand::TopK::new(opts.top_k);
+        // pending：剪枝重定位后待处理的 doc（块首命中不得丢失）
+        let mut pending: Option<u32> = None;
+        loop {
+            let doc = match pending.take() {
+                Some(d) => d,
+                None => match leaf.advance() {
+                    Some(d) => d,
+                    None => break,
+                },
+            };
+            let score = leaf.score();
+            local.push(score, doc);
+            let theta = local.theta();
+            if theta <= 0.0 {
+                continue; // 堆未满
+            }
+            match min_freq_for_theta(theta, opts.scorer, seg, fid, meta.docs_count, boost) {
+                Some(min_freq) => match leaf.prune_to_min_freq(min_freq)? {
+                    crate::formats::postings::SkipPrune::Continue => {}
+                    crate::formats::postings::SkipPrune::Repositioned(d, _) => pending = Some(d),
+                    crate::formats::postings::SkipPrune::Exhausted => {
+                        break; // 本段剩余块的 max_freq 全部不达标
+                    }
+                },
+                None => break, // 分数上界 ≤ θ → 本段剩余不可能进 top-k
+            }
+        }
+        for (s, d) in local.into_vec() {
+            hits.push(Hit {
+                segment: seg_idx,
+                doc: d,
+                score: s,
+            });
+        }
+    }
+    hits.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.segment.cmp(&b.segment))
+            .then(a.doc.cmp(&b.doc))
+    });
+    hits.truncate(opts.top_k);
+    Ok(hits)
+}
+
+/// θ → 进入 top-k 所需的最小 freq（块 max_freq 剪枝判据）。
+///
+/// 分数上界按 len=1（最小 norm → 最大分数）保守放缩：块内任何 doc 的
+/// 分数 ≤ score(max_freq, len=1)。None = 无 freq 可达 θ（idf 上界 ≤ θ）。
+fn min_freq_for_theta(
+    theta: f32,
+    kind: ScorerKind,
+    seg: &SegmentReader,
+    fid: u32,
+    docs_count: u32,
+    boost: f32,
+) -> Option<u32> {
+    use crate::search::scorer::{BM25_B, BM25_K1};
+    let (docs_with_field, total_term_freq) = seg.field_stats(fid);
+    let n = docs_count as f32;
+    let nf = docs_with_field.max(1) as f32;
+    let idf = (1.0 + (nf - n + 0.5) / (n + 0.5)).ln();
+    match kind {
+        ScorerKind::None => None,
+        ScorerKind::Bm25 => {
+            let avg = if docs_with_field > 0 {
+                total_term_freq as f32 / docs_with_field as f32
+            } else {
+                1.0
+            };
+            let avg_inv = 1.0 / avg.max(1.0);
+            let nt_min = 1.0 - BM25_B + BM25_B * 1.0 * avg_inv;
+            let denom = boost * idf * (BM25_K1 + 1.0) - theta;
+            if denom <= 0.0 {
+                return None;
+            }
+            let f = (theta * BM25_K1 * nt_min) / denom;
+            Some((f.ceil() as u32).max(1))
+        }
+        ScorerKind::TfIdf => {
+            let denom = boost * idf;
+            if denom <= 0.0 {
+                return None;
+            }
+            let f = (theta / denom).powi(2);
+            Some((f.ceil() as u32).max(1))
+        }
+    }
 }
 
 /// 在单段上执行查询 → doc 迭代器（含打分）。
@@ -538,6 +664,18 @@ pub fn execute_segment<'a>(
             let Some(fid) = seg.meta().field_by_name(field).map(|f| f.id) else {
                 return Ok(Box::new(iterator::EmptyIterator::new()));
             };
+            // M7c：ff 快路径（字段有 I64/F64 ff 列 + freq=1 守卫），失败回退 term 路径
+            if let Some(it) = multi::ff_range_fastpath(
+                seg,
+                fid,
+                low.as_deref(),
+                high.as_deref(),
+                *include_low,
+                *include_high,
+                scorer_kind,
+            )? {
+                return Ok(it);
+            }
             let scorer_for = make_scorer_for(seg, fid, scorer_kind);
             multi::term_range_union(
                 seg,
@@ -561,6 +699,17 @@ pub fn execute_segment<'a>(
             };
             let lo = low.map(crate::common::zv::encode_zvfloat_be);
             let hi = high.map(crate::common::zv::encode_zvfloat_be);
+            if let Some(it) = multi::ff_range_fastpath(
+                seg,
+                fid,
+                lo.as_ref().map(|b| b.as_slice()),
+                hi.as_ref().map(|b| b.as_slice()),
+                *include_low,
+                *include_high,
+                scorer_kind,
+            )? {
+                return Ok(it);
+            }
             let scorer_for = make_scorer_for(seg, fid, scorer_kind);
             multi::term_range_union(
                 seg,

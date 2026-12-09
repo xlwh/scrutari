@@ -26,6 +26,17 @@ pub const DOCS_PER_BLOCK: usize = 128;
 /// skip 单条 entry 的字节数：last_doc(4) + doc_off(8) + pos_off(8) + pay_off(8) + max_freq(4)。
 pub const SKIP_ENTRY_LEN: usize = 32;
 
+/// 块级剪枝结果（M7c 单 term top-k）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkipPrune {
+    /// 当前块 max_freq 仍可达 min_freq → 继续常规扫描（不得跳过其剩余 doc）。
+    Continue,
+    /// 已重定位到更优块（首 doc, freq）——调用方须消费该项。
+    Repositioned(u32, u32),
+    /// 剩余块均不可能达标 → 本段扫描可结束。
+    Exhausted,
+}
+
 /// postings 流写入器（.doc/.pos/.pay 三流同步推进）。
 pub struct PostingsWriter {
     doc_w: Box<dyn IndexFileWriter>,
@@ -720,6 +731,67 @@ impl<'s> PostingsIter<'s> {
         };
         self.bi += 1;
         Some((doc, freq))
+    }
+
+    /// skip 块级剪枝（M7c 单 term top-k θ 剪枝）。
+    ///
+    /// - **当前块** max_freq ≥ min_freq → `Continue`（其剩余 doc 仍可能达标，
+    ///   不得跳过——这是剪枝正确性的关键）；
+    /// - 否则线性扫（max_freq 非单调）首个「首 doc > cur_doc 且
+    ///   max_freq ≥ min_freq」的块并 seek 到其首 doc → `Repositioned`；
+    /// - 无此类块 → `Exhausted`（本段剩余不可能达标）。
+    ///
+    /// 单块 term（无 skip）：max_freq 上界 = freq_sum。
+    pub fn skip_to_min_block_freq(&mut self, cur_doc: u32, min_freq: u32) -> Result<SkipPrune> {
+        if self.done {
+            return Ok(SkipPrune::Exhausted);
+        }
+        if self.meta.skip_start == 0 {
+            // 单块：上界 = freq_sum ≥ 块内任意 freq
+            return Ok(if self.meta.freq_sum >= min_freq as u64 {
+                SkipPrune::Continue
+            } else {
+                SkipPrune::Exhausted
+            });
+        }
+        let n_off = self.meta.skip_start;
+        self.doc_w.ensure(n_off, 4)?;
+        let hdr = self.doc_w.view(n_off, 4).to_vec();
+        let num_blocks = u32::from_le_bytes(hdr[0..4].try_into().expect("4 bytes")) as usize;
+        // 当前块下标 = 已解码 doc 总数 − 当前块内 doc 数，再除块长
+        let cur_block = (self.docs_decoded - self.docs.len()) / DOCS_PER_BLOCK;
+        if cur_block < num_blocks {
+            let e = self.read_skip_entry(n_off, cur_block);
+            if e.4 >= min_freq {
+                return Ok(SkipPrune::Continue);
+            }
+        }
+        let mut prev_last = 0u32;
+        for idx in 0..num_blocks {
+            let e = self.read_skip_entry(n_off, idx);
+            let first = if idx == 0 { 0 } else { prev_last + 1 };
+            prev_last = e.0;
+            if first <= cur_doc {
+                continue; // 已消费（含当前块：其 max_freq 已查过）
+            }
+            if e.4 >= min_freq {
+                self.seek(first)?;
+                return Ok(match self.scan_cur() {
+                    Some((d, f)) => SkipPrune::Repositioned(d, f),
+                    None => SkipPrune::Exhausted,
+                });
+            }
+        }
+        Ok(SkipPrune::Exhausted)
+    }
+
+    /// 当前定位项（seek 后可取；未定位返回 None）。
+    fn scan_cur(&self) -> Option<(u32, u32)> {
+        if self.bi == 0 || self.docs.is_empty() {
+            return None;
+        }
+        let i = self.bi - 1;
+        self.docs.get(i).map(|&d| (d, self.freqs[i]))
     }
 
     fn read_skip_entry(&mut self, skip_off: u64, idx: usize) -> (u32, u64, u64, u64, u32) {

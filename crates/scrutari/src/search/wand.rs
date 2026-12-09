@@ -42,20 +42,20 @@ impl Ord for F32Ord {
 
 /// Top-K 最小堆：并列分数保留 doc 小者（与 sort+truncate 平局规则一致）。
 #[derive(Debug)]
-struct TopK {
+pub(crate) struct TopK {
     heap: BinaryHeap<Reverse<(F32Ord, u32)>>,
     k: usize,
 }
 
 impl TopK {
-    fn new(k: usize) -> Self {
+    pub(crate) fn new(k: usize) -> Self {
         TopK {
             heap: BinaryHeap::with_capacity(k + 1),
             k,
         }
     }
 
-    fn theta(&self) -> f32 {
+    pub(crate) fn theta(&self) -> f32 {
         if self.heap.len() < self.k {
             0.0
         } else {
@@ -66,7 +66,7 @@ impl TopK {
         }
     }
 
-    fn push(&mut self, score: f32, doc: u32) {
+    pub(crate) fn push(&mut self, score: f32, doc: u32) {
         if self.k == 0 {
             return;
         }
@@ -82,7 +82,7 @@ impl TopK {
         }
     }
 
-    fn into_vec(mut self) -> Vec<(f32, u32)> {
+    pub(crate) fn into_vec(mut self) -> Vec<(f32, u32)> {
         let mut out = Vec::with_capacity(self.heap.len());
         while let Some(Reverse((F32Ord(s), d))) = self.heap.pop() {
             out.push((s, d));

@@ -8,9 +8,9 @@
 #[cfg(test)]
 mod corpus;
 #[cfg(test)]
-mod metrics;
-#[cfg(test)]
 mod e2e_bench;
+#[cfg(test)]
+mod metrics;
 
 #[cfg(test)]
 mod codec_bench {

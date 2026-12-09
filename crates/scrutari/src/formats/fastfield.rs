@@ -364,6 +364,49 @@ impl FastFieldReader {
             FFType::Bool => FFValue::Bool(raw != 0),
         }
     }
+
+    /// 顺序块访问（range 扫描等批量路径）：解块 `block` 的内部 u64 表示到
+    /// `out`，返回块内有效值数。`block == n_blocks` 为尾块（varint 区）。
+    /// u64 族 = (hi<<32)|lo。
+    pub fn block_values(&self, block: usize, out: &mut [u64; FF_BLOCK]) -> Result<usize> {
+        let n_blocks = self.n_blocks as usize;
+        if block < n_blocks {
+            let mut lo = vec![0u32; FF_BLOCK];
+            let mut hi = vec![0u32; FF_BLOCK];
+            self.decode_block(block, &mut lo, &mut hi)?;
+            for (i, o) in out.iter_mut().enumerate() {
+                *o = if self.ff_type.is_u64_family() {
+                    ((hi[i] as u64) << 32) | lo[i] as u64
+                } else {
+                    lo[i] as u64
+                };
+            }
+            Ok(FF_BLOCK)
+        } else if block == n_blocks && self.tail_count > 0 {
+            // 尾块：tail_start + 4 起连续 varint（逐字节 LEB128）
+            let mut at = self.tail_start + 4;
+            let mut count = 0usize;
+            while count < self.tail_count as usize && count < FF_BLOCK {
+                let mut raw = 0u64;
+                let mut shift = 0u32;
+                loop {
+                    let mut b = [0u8; 1];
+                    self.slice.read_at(at, &mut b)?;
+                    at += 1;
+                    raw |= ((b[0] & 0x7F) as u64) << shift;
+                    if b[0] & 0x80 == 0 {
+                        break;
+                    }
+                    shift += 7;
+                }
+                out[count] = raw;
+                count += 1;
+            }
+            Ok(count)
+        } else {
+            Ok(0)
+        }
+    }
 }
 
 /// 顺序扫描全部值（合并/校验用；块顺序解包 + 尾块）。

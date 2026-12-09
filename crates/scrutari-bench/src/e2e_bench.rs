@@ -57,10 +57,7 @@ fn build_index(
     mk_doc: impl Fn(usize) -> Document,
 ) -> (EasyIndex, f64, u64, i64) {
     let index = EasyIndex::open(
-        Box::new(
-            scrutari::directory::FsDirectory::new(&tmp.join("idx"))
-                .expect("fs dir"),
-        ),
+        Box::new(scrutari::directory::FsDirectory::new(tmp.join("idx")).expect("fs dir")),
         schema,
         IndexOptions {
             segment_docs_max: COMMIT_EVERY,
@@ -114,7 +111,7 @@ fn bench_en_100k() {
     let tmp = tempfile::tempdir().expect("tmpdir");
     let docs = gen_en_docs(N, 20261210);
 
-    let (index, secs, bytes, peak) = build_index(&tmp.path(), en_schema(), N, |i| {
+    let (index, secs, bytes, peak) = build_index(tmp.path(), en_schema(), N, |i| {
         let d = &docs[i];
         Document::new()
             .text("pk", d.pk.clone())
@@ -125,11 +122,19 @@ fn bench_en_100k() {
             .boolean("flag", d.flag)
             .text("cat", d.cat)
     });
-    println!("[en-100k] write: {N} docs in {secs:.3}s → {:.0} docs/s ({COMMIT_EVERY}-doc commits)",
-        N as f64 / secs);
-    println!("[en-100k] storage: {} MB ({:.0} bytes/doc)", bytes / 1_048_576,
-        bytes as f64 / N as f64);
-    println!("[en-100k] peak alloc (write phase): {:.1} MB", peak as f64 / 1_048_576.0);
+    println!(
+        "[en-100k] write: {N} docs in {secs:.3}s → {:.0} docs/s ({COMMIT_EVERY}-doc commits)",
+        N as f64 / secs
+    );
+    println!(
+        "[en-100k] storage: {} MB ({:.0} bytes/doc)",
+        bytes / 1_048_576,
+        bytes as f64 / N as f64
+    );
+    println!(
+        "[en-100k] peak alloc (write phase): {:.1} MB",
+        peak as f64 / 1_048_576.0
+    );
 
     let s = index.searcher().expect("searcher");
     assert_eq!(s.live_doc_count() as usize, N);
@@ -141,8 +146,20 @@ fn bench_en_100k() {
         boost: 1.0,
     };
     report_query("term_common(body:the)", &s, &t("body", "the"), false, 100);
-    report_query("term_medium(body:people)", &s, &t("body", "people"), false, 100);
-    report_query("term_rare(body:tundra)", &s, &t("body", "tundra"), false, 100);
+    report_query(
+        "term_medium(body:people)",
+        &s,
+        &t("body", "people"),
+        false,
+        100,
+    );
+    report_query(
+        "term_rare(body:tundra)",
+        &s,
+        &t("body", "tundra"),
+        false,
+        100,
+    );
     let and = Query::And(vec![t("body", "people"), t("body", "world")]);
     report_query("and(people,world)", &s, &and, false, 100);
     let or4 = Query::Or(vec![
@@ -213,7 +230,7 @@ fn bench_zh_100k() {
         .unwrap()
         .build();
 
-    let (index, secs, bytes, peak) = build_index(&tmp.path(), schema, N, |i| {
+    let (index, secs, bytes, peak) = build_index(tmp.path(), schema, N, |i| {
         let d = &docs[i];
         Document::new()
             .text("pk", d.pk.clone())
@@ -222,11 +239,19 @@ fn bench_zh_100k() {
             .number("num", d.num)
             .text("cat", d.cat)
     });
-    println!("[zh-100k] write: {N} docs in {secs:.3}s → {:.0} docs/s",
-        N as f64 / secs);
-    println!("[zh-100k] storage: {} MB ({:.0} bytes/doc)", bytes / 1_048_576,
-        bytes as f64 / N as f64);
-    println!("[zh-100k] peak alloc (write phase): {:.1} MB", peak as f64 / 1_048_576.0);
+    println!(
+        "[zh-100k] write: {N} docs in {secs:.3}s → {:.0} docs/s",
+        N as f64 / secs
+    );
+    println!(
+        "[zh-100k] storage: {} MB ({:.0} bytes/doc)",
+        bytes / 1_048_576,
+        bytes as f64 / N as f64
+    );
+    println!(
+        "[zh-100k] peak alloc (write phase): {:.1} MB",
+        peak as f64 / 1_048_576.0
+    );
 
     let s = index.searcher().expect("searcher");
     assert_eq!(s.live_doc_count() as usize, N);
@@ -254,7 +279,7 @@ fn bench_zh_100k() {
 fn bench_numeric_100k() {
     let tmp = tempfile::tempdir().expect("tmpdir");
     let docs = gen_num_docs(N, 20261212);
-    let (index, secs, bytes, peak) = build_index(&tmp.path(), num_schema(), N, |i| {
+    let (index, secs, bytes, peak) = build_index(tmp.path(), num_schema(), N, |i| {
         let d = &docs[i];
         Document::new()
             .text("pk", d.pk.clone())
@@ -263,10 +288,19 @@ fn bench_numeric_100k() {
             .boolean("flag", d.flag)
             .text("cat", d.cat)
     });
-    println!("[num-100k] write: {N} docs in {secs:.3}s → {:.0} docs/s", N as f64 / secs);
-    println!("[num-100k] storage: {} MB ({:.0} bytes/doc)", bytes / 1_048_576,
-        bytes as f64 / N as f64);
-    println!("[num-100k] peak alloc (write phase): {:.1} MB", peak as f64 / 1_048_576.0);
+    println!(
+        "[num-100k] write: {N} docs in {secs:.3}s → {:.0} docs/s",
+        N as f64 / secs
+    );
+    println!(
+        "[num-100k] storage: {} MB ({:.0} bytes/doc)",
+        bytes / 1_048_576,
+        bytes as f64 / N as f64
+    );
+    println!(
+        "[num-100k] peak alloc (write phase): {:.1} MB",
+        peak as f64 / 1_048_576.0
+    );
 
     let s = index.searcher().expect("searcher");
     let rng = |lo: i64, hi: i64| Query::Range {
@@ -277,8 +311,20 @@ fn bench_numeric_100k() {
         include_high: false,
     };
     report_query("range_narrow(val 100..200)", &s, &rng(100, 200), false, 100);
-    report_query("range_medium(val 0..10000)", &s, &rng(0, 10_000), false, 100);
-    report_query("range_wide(val 1000..1e6)", &s, &rng(1000, 1_000_000), false, 100);
+    report_query(
+        "range_medium(val 0..10000)",
+        &s,
+        &rng(0, 10_000),
+        false,
+        100,
+    );
+    report_query(
+        "range_wide(val 1000..1e6)",
+        &s,
+        &rng(1000, 1_000_000),
+        false,
+        100,
+    );
     report_query(
         "field_exists(val)",
         &s,
@@ -288,12 +334,25 @@ fn bench_numeric_100k() {
         false,
         100,
     );
-    report_query("term(flag:1)", &s, &Query::Term { field: "flag".into(), term: b"1".to_vec(), boost: 1.0 }, false, 100);
-    let and = Query::And(vec![rng(0, 10_000), Query::Term {
-        field: "cat".into(),
-        term: b"a".to_vec(),
-        boost: 1.0,
-    }]);
+    report_query(
+        "term(flag:1)",
+        &s,
+        &Query::Term {
+            field: "flag".into(),
+            term: b"1".to_vec(),
+            boost: 1.0,
+        },
+        false,
+        100,
+    );
+    let and = Query::And(vec![
+        rng(0, 10_000),
+        Query::Term {
+            field: "cat".into(),
+            term: b"a".to_vec(),
+            boost: 1.0,
+        },
+    ]);
     report_query("and(range,cat=a)", &s, &and, false, 100);
 }
 
@@ -302,7 +361,7 @@ fn bench_numeric_100k() {
 fn smoke_bench_harness() {
     let tmp = tempfile::tempdir().expect("tmpdir");
     let docs = gen_en_docs(500, 7);
-    let (index, secs, bytes, _peak) = build_index(&tmp.path(), en_schema(), 500, |i| {
+    let (index, secs, bytes, _peak) = build_index(tmp.path(), en_schema(), 500, |i| {
         let d = &docs[i];
         Document::new()
             .text("pk", d.pk.clone())
