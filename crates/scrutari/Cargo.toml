@@ -1,0 +1,22 @@
+[package]
+name = "scrutari"
+description = "A high-performance full-text search index library (iresearch-compatible semantics, rewritten in Rust)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+tracing.workspace = true
+crc32c.workspace = true
+roaring.workspace = true
+stream-vbyte.workspace = true
+bitpacking.workspace = true
+memmap2.workspace = true
+parking_lot.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+rand.workspace = true

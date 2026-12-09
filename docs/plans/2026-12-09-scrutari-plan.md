@@ -1,0 +1,96 @@
+# Scrutari 计划与工作拆分
+
+- 版本：v0.1（2026-12-09）
+- 上游事实源：`docs/design/2026-12-09-scrutari-design.md`
+- 工作方式：按里程碑严格串行推进；本文件是唯一进度事实源（`[x]`/`[ ]` 实时回写）；验收一律以实际运行输出为证据。
+
+## 前置条件
+
+- [x] iresearch 源码研究完成（index/formats/search/analysis 四份报告）
+- [x] 关键决策已确认：核心自研 + 成熟 crate；自建基准；分析器全量对齐 + jieba；核心库 + easy SDK 对等
+- [ ] 工程脚手架（M0）
+
+## 里程碑
+
+### M0 工程脚手架与基础原语
+- [x] workspace + crate 骨架（scrutari / scrutari-easy / scrutari-bench），rust-toolchain.toml，CI（cargo fmt/clippy/test）
+- [x] `common/`：varint、zvlong/zvfloat（顺序保持字节）、stream-vbyte 封装、bitpacking 封装、crc32c、roaring 封装
+- [x] `directory/`：Directory trait + FSDirectory / MMapDirectory / MemoryDirectory + directory_cleaner（Arc 引用计数语义）
+- [x] 错误体系（thiserror）+ 日志依赖（tracing 就位；M0 无日志面，首个日志调用随 M2 格式模块引入）
+- 验收：cargo test 通过；目录 IO + cleaner 单测；编码原语 roundtrip 单测（含 property test）
+- 验收证据（2026-12-09）：
+  - `cargo test --workspace` → `test result: ok. 38 passed; 0 failed`（含 property test：varint/zvfloat/zigzag、svec、bitpacking roundtrip）
+  - `cargo clippy --workspace --all-targets -- -D warnings` → exit 0（0 warning）
+  - `cargo fmt --all -- --check` → 通过
+  - 修复记录：sortable-bytes `-0.0/0.0` 归一化（encode 时 `f+0.0`）；stream-vbyte 小数组（<4 元素）decode 需 ≥4 缓冲垫底；delta 语义改为 base 锚定（delta[0]=sorted[0]-base，修复重复值下溢）；bitpacking 0.9.3 `compress_sorted(initial, values, out, bits)` 参数序（initial 在前）
+  - 备忘：stream-vbyte 0.3.2 在 aarch64 无 SIMD 后端，M2 编码微基准重估（备选自写 varint 块）
+
+### M1 分析器（召回对齐基础）
+- [ ] Token/TokenStream trait + `raw`/`standard`（UAX#29 + NFC + lowercase + stopwords）
+- [ ] `ngram`（min/max、UTF8/Binary、start/end marker、granularity_prefix）、`delimiter`
+- [ ] `stemmer`（rust-stemmers 对齐 snowball 算法表）、`pipeline` 组合器（term/offset/increment 语义对齐）
+- [ ] `jieba`（feature `chinese`，CutForSearch 语义）
+- [ ] AnalyzerRegistry + serde 配置
+- 验收：golden token 测试；英文语料与 iresearch text_token_stream 对拍（记录差异到 docs/analysis-diff.md）；中文分词输出与 jieba CutForSearch 对拍
+
+### M2 段格式 v1：单段读写闭环（性能关键验证点）
+- [ ] 内存 invert：DocBuffer（HashMap<term, PostingBuf>）→ flush 单遍编码
+- [ ] term dictionary：分块 + 前缀压缩 + fst 块索引（seek_ge / automaton）
+- [ ] postings .doc/.pos/.pay：128 块 delta + stream-vbyte、freq==1 隐式位、skip（固定 stride + block_max）
+- [ ] stored fields（zstd 分块帧）、fastfields（packed ints + norms 列）、docs_mask（roaring）
+- [ ] SegmentWriter / SegmentReader / term iterator（seek_ge）
+- [ ] **编码微基准前置验证**：stream-vbyte vs bitpacking vs varint，确定 D3 最终方案（写入设计文档 §4）
+- 验收：随机语料（proptest）写→读 roundtrip 精确断言 term/freq/pos/offset；reopen 一致；微基准数据进 docs/bench/m2-codec.md
+
+### M3 IndexWriter：并发写入与 MVCC
+- [ ] WriterBatch / SegmentCtx / per-thread batch；tick 单调 + tick 边界部分提交
+- [ ] commit 两阶段（meta .tmp→rename）+ ArcSwap 快照发布 + reader.reload()
+- [ ] delete-by-query / replace（depends_on 依赖链）/ rollback
+- [ ] flush 触发（内存/文档阈值）、segment_docs_max/memory 预算
+- [ ] 崩溃恢复：启动只信 index_meta、忽略 .tmp
+- 验收：并发写入压测（多线程 batch + 并发快照读，无脏读/丢失更新）；删除与 replace 语义单测（对拍 iresearch tests/ 对应用例语义）；崩溃注入测试
+
+### M4 查询引擎与打分
+- [ ] doc_iterator trait + term/prefix/wildcard/fuzzy/range(+granular numeric)/ngram_similarity 迭代器（FST 自动机求交）
+- [ ] conjunction/disjunction（1/2/小/堆/位图窗口）/min_match/exclusion/all/column_existence
+- [ ] phrase（位置匹配 + offsets/payload）；nested（P2 可延至 M6）
+- [ ] BM25（公式与 norm 语义对齐 iresearch，BM1/BM15/BM25 变体）/TFIDF/boost；stats 收集
+- [ ] Block-Max WAND（term block-max + root pivot）+ TopKCollector/CountCollector
+- 验收：golden 正确性（每类查询 vs brute-force，结果集 + 分数序 100% 一致，进 CI）；WAND 开/关结果一致性；BM25 公式对拍 iresearch
+
+### M5 合并、清理与目录治理
+- [ ] MergeWriter（doc id 重映射、过滤已删、列直拷）+ 内置合并策略（tier/size/docs）+ 可插拔 trait
+- [ ] directory_cleaner（Arc 引用计数）+ consolidation API（对齐 writer.Consolidate）
+- 验收：删除后合并正确性测试（live doc 连续、term 全对）；多轮写删合压的 IO 稳定性测试
+
+### M6 高层 SDK（scrutari-easy）+ nested
+- [ ] EasyIndex / schema 字段（Text/Keyword/Number/Float/Double/Boolean/stored-only）
+- [ ] Searcher / index_inspector / consolidate(policy)
+- [ ] ByNestedFilter（父子嵌套查询）
+- 验收：端到端集成测试（建索引→搜索→更新→合并→快照读全流程）
+
+### M7 基准、调优与存储成本验证
+- [ ] scrutari-bench：EN wiki 10 万 docs / ZH jieba 10 万 docs / 数值混合三数据集；写吞吐、查询 p50/p99、磁盘字节、peak RSS
+- [ ] 与 iresearch 公开口径（README/microbench/论文）对齐的对比报告 → docs/bench/2026-*-bench-report.md
+- [ ] 热点调优（profile 驱动：invert、迭代器、fastfield 读路径）
+- 验收：达到设计文档 §0 四项量化指标；报告含方法论与复现命令
+
+### M8 文档、发布收尾
+- [ ] 用户指南 docs/user/、API 示例 examples/、CHANGELOG
+- [ ] 全量回归 + clippy clean + 最终代码审查
+- [ ] memodb 沉淀（结论/坑/基准口径）
+
+## 测试与证据纪律
+
+- 每里程碑验收命令与输出追加到本文件对应节（"验收证据"小节）。
+- 长任务（>2min）一律后台运行 + 周期汇报。
+- 召回/排序对拍测试从 M4 起进入 CI，不得降级为 skip。
+
+## 范围备忘（P2，默认不做）
+
+- fastText 分类、minhash、collation（ICU）、python/swig 绑定
+- by_nested 若 M6 前时间紧张则整体移到 P2
+
+## 验收证据
+
+（里程碑推进时在此回填）

@@ -1,0 +1,38 @@
+[workspace]
+resolver = "2"
+members = ["crates/scrutari", "crates/scrutari-easy", "crates/scrutari-bench"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["zhb"]
+
+[workspace.dependencies]
+# 错误与日志
+thiserror = "2"
+tracing = "0.1"
+
+# 编码与压缩
+crc32c = "0.6"
+roaring = "0.10"
+stream-vbyte = "0.3"
+bitpacking = "0.9"
+memmap2 = "0.9"
+
+# 并发
+parking_lot = "0.12"
+
+# 测试
+proptest = "1"
+tempfile = "3"
+rand = "0.8"
+
+[profile.release]
+debug = true
+lto = "thin"
+codegen-units = 1
+
+[profile.bench]
+debug = true
+inherits = "release"
