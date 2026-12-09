@@ -100,7 +100,9 @@
 - [x] **M5c**：MergeWriter（`index/merge.rs`：doc id 重映射 O(1) 反查 live_origins + live 过滤；postings 重编码 = 跨段 term 归并（BTreeMap）→ `PostingBuf::merge_doc` 批量注入（freq/pos/pay 直拷）→ SegmentWriter::finish 复用全部 flush 机制；stored/norms 逐 doc 重写；ff/existence 经 add_value 重建；ticks 保留源值（tick 遮蔽语义跨合并保持）；合并段无 docs_mask）+ 合并策略 trait（`MergePolicy::pick` + TierPolicy（同层 ≤3x）/DocsPolicy（live<阈值）/SizePolicy（byte<阈值），SegmentEntry 新增 byte_size）+ `IndexWriter::consolidate(policy)`（commit_lock 互斥、pending 不退役、两阶段 meta 提交、meta_guards 含段 meta.json + cleaner）
 - **M5c 清理器修正**：`*.meta.json` 无条件豁免 → 旧段 meta.json 永不清理（泄漏）；改为仅豁免 `index_meta.json(.tmp)`，段 meta.json 走引用守卫（commit/consolidate meta_guards 补 `{seg}.meta.json`）
 - **M5c 验收证据（2026-12-10）**：merge.rs 策略单测 3/3 + consolidate 集成 4/4（删除后合并：pk→stored/norm/num/存在性全对 + 4 查询结果集一致 + doc id 连续无 mask + 合并重映射后存在性/ff 精确断言 [0,1,3,4,6]；合并后删除查询 tick 遮蔽生效；tier 策略合并；12 轮写删合压 IO 稳定性：目录文件 ⊆ 当前 meta 引用 ∪ meta.json，无泄漏）；全量 `cargo test --workspace --all-features` = 96+4+10+6+4+5+3 全绿；clippy -D warnings = 0；fmt 通过
-- [ ] **M5d**：ngram_similarity（查询文本 ngram 化 → MinMatch(terms, 阈值) 组合，阈值 = 命中 ngram 数 / 查询 ngram 总数）
+- [x] **M5d**：ngram_similarity：`Query::NgramSimilarity{field,text,min_gram,max_gram,threshold}`；查询文本经 NgramStream（UTF-8 字符粒度、无 marker）→ **distinct** ngram 集合 → 委派 `MinMatch(Term(field,g), min_match=ceil(threshold×distinct))`（|query∩doc|/|query| ≥ threshold ⟺ count ≥ ceil(th×N)，整数计数下等价）；prepare 校验（min_gram≥1、≤max_gram、threshold∈(0,1]、text 为合法非空 UTF-8）
+- **M5d 验收证据（2026-12-10）**：search_m5 7/7（ngram 相似度 vs brute-force 对拍 × 4 个阈值 [0.3,0.5,0.8,1.0] 全等 + 参数校验拒绝 + 无字段空结果）；全量 `cargo test --workspace --all-features` = 96+4+10+6+4+7+3 全绿；clippy -D warnings = 0；fmt 通过
+- [x] **M5 里程碑验收**：M5a+M5b+M5c+M5d 全部验收三件套绿；删除后合并正确性 + 12 轮写删合压 IO 稳定性（真实 FS 无泄漏）达成 M5 验收目标
 - [ ] 验收：删除后合并正确性（live doc 连续、term/doc/stored/norms 全对）+ 多轮写删合压 IO 稳定性（无文件泄漏）+ fastfield/existence roundtrip + 全量回归三件套
 
 ### M6 高层 SDK（scrutari-easy）+ nested

@@ -152,3 +152,139 @@ fn test_segment_existence_column_direct() {
         assert_eq!(ff.get(2).unwrap(), FFValue::U64(20));
     }
 }
+
+// ---- M5d：ngram_similarity（查询文本 ngram 化 → MinMatch） ----
+
+use scrutari::analysis::ngram::{NgramOptions, NgramStream};
+
+/// 文本 → distinct ngram 集合（UTF-8 字符粒度，min..=max）。
+fn ngrams_of(text: &str, min: usize, max: usize) -> std::collections::BTreeSet<Vec<u8>> {
+    let opts = NgramOptions {
+        min_gram: min,
+        max_gram: max,
+        preserve_original: false,
+        binary: false,
+        start_marker: String::new(),
+        end_marker: String::new(),
+    };
+    let mut st = NgramStream::new(opts).unwrap();
+    assert!(st.reset(text.as_bytes()));
+    let mut out = std::collections::BTreeSet::new();
+    while let Some(t) = st.next() {
+        out.insert(t.term.clone());
+    }
+    out
+}
+
+#[test]
+fn test_ngram_similarity_matches_bruteforce() {
+    let dir = Box::new(MemoryDirectory::new());
+    let w = IndexWriter::open(dir, IndexOptions::default()).unwrap();
+    w.declare_field("pk", FieldFeatures::text()).unwrap();
+    w.declare_field("body", FieldFeatures::text()).unwrap();
+    let texts: [(&str, &str); 6] = [
+        ("k0", "hello world"),
+        ("k1", "help me now"),
+        ("k2", "yellow sun"),
+        ("k3", "hello there friend"),
+        ("k4", "completely different stuff"),
+        ("k5", "quick brown fox"),
+    ];
+    let mut b = w.get_batch();
+    for (pk, text) in texts {
+        b.start_doc();
+        b.add_tokens("pk", &analyze(pk)).unwrap();
+        // body 用 ngram(2,3) 分析器语义写入
+        let opts = NgramOptions {
+            min_gram: 2,
+            max_gram: 3,
+            preserve_original: false,
+            binary: false,
+            start_marker: String::new(),
+            end_marker: String::new(),
+        };
+        let mut st = NgramStream::new(opts).unwrap();
+        assert!(st.reset(text.as_bytes()));
+        let toks: Vec<Token> = std::iter::from_fn(|| st.next().cloned()).collect();
+        b.add_tokens("body", &toks).unwrap();
+        b.end_doc();
+    }
+    w.commit().unwrap();
+    drop(b);
+    let reader = w.open_reader().unwrap();
+
+    // brute-force 参照：overlap = |query_grams ∩ doc_grams| / |query_grams| ≥ th
+    let query_text = "hello world";
+    let q_grams = ngrams_of(query_text, 2, 3);
+    for th in [0.3f32, 0.5, 0.8, 1.0] {
+        let mut expected = Vec::new();
+        for (pk, text) in texts {
+            let d_grams = ngrams_of(text, 2, 3);
+            let hit = q_grams.iter().filter(|g| d_grams.contains(*g)).count();
+            if (hit as f32) >= th * q_grams.len() as f32 {
+                expected.push(pk.to_string());
+            }
+        }
+        expected.sort();
+
+        let q = Query::NgramSimilarity {
+            field: "body".into(),
+            text: query_text.as_bytes().to_vec(),
+            min_gram: 2,
+            max_gram: 3,
+            threshold: th,
+        };
+        let p = prepare(&q).unwrap();
+        let hits = search(&reader.snapshot(), &p, &opts(10)).unwrap();
+        assert_eq!(pks_of(&reader, &hits), expected, "threshold {th}");
+    }
+}
+
+#[test]
+fn test_ngram_similarity_validation_and_empty() {
+    // 非法参数
+    assert!(prepare(&Query::NgramSimilarity {
+        field: "f".into(),
+        text: b"ab".to_vec(),
+        min_gram: 0,
+        max_gram: 2,
+        threshold: 0.5,
+    })
+    .is_err());
+    assert!(prepare(&Query::NgramSimilarity {
+        field: "f".into(),
+        text: b"ab".to_vec(),
+        min_gram: 3,
+        max_gram: 2,
+        threshold: 0.5,
+    })
+    .is_err());
+    assert!(prepare(&Query::NgramSimilarity {
+        field: "f".into(),
+        text: b"ab".to_vec(),
+        min_gram: 1,
+        max_gram: 2,
+        threshold: 0.0,
+    })
+    .is_err());
+    assert!(prepare(&Query::NgramSimilarity {
+        field: "f".into(),
+        text: b"ab".to_vec(),
+        min_gram: 1,
+        max_gram: 2,
+        threshold: 1.5,
+    })
+    .is_err());
+    // 无字段 → 空结果
+    let (reader, _w) = build();
+    let q = Query::NgramSimilarity {
+        field: "nope".into(),
+        text: b"hello".to_vec(),
+        min_gram: 2,
+        max_gram: 3,
+        threshold: 0.5,
+    };
+    let p = prepare(&q).unwrap();
+    let hits = search(&reader.snapshot(), &p, &opts(10)).unwrap();
+    assert!(hits.is_empty());
+}

@@ -6,6 +6,7 @@ pub mod multi;
 pub mod scorer;
 pub mod wand;
 
+use crate::analysis::TokenStream as _;
 use crate::error::{Result, ScrutariError};
 use crate::formats::terms::TermMeta;
 use crate::index::index_reader::IndexState;
@@ -78,6 +79,16 @@ pub enum Query {
     /// 字段存在（column_existence；M5b，仅数值 fastfield 字段精确支持，
     /// 非 ff 字段执行时空结果）。
     FieldExists { field: String },
+    /// ngram 相似度（M5d）：查询文本 ngram 化（min..=max，UTF-8 字符粒度，
+    /// 去重）→ MinMatch(terms, ceil(distinct × threshold))；文档侧由 ngram
+    /// 分析器产生同参 term（对齐 iresearch by_ngram_similarity 语义）。
+    NgramSimilarity {
+        field: String,
+        text: Vec<u8>,
+        min_gram: usize,
+        max_gram: usize,
+        threshold: f32,
+    },
 }
 
 /// 搜索选项。
@@ -194,6 +205,32 @@ pub fn prepare(query: &Query) -> Result<PreparedQuery> {
         Query::FieldExists { field } => {
             if field.is_empty() {
                 return Err(ScrutariError::InvalidArgument("empty field".into()));
+            }
+        }
+        Query::NgramSimilarity {
+            field,
+            text,
+            min_gram,
+            max_gram,
+            threshold,
+        } => {
+            if field.is_empty() {
+                return Err(ScrutariError::InvalidArgument("empty field".into()));
+            }
+            if *min_gram == 0 || *min_gram > *max_gram {
+                return Err(ScrutariError::InvalidArgument(
+                    "min_gram must be > 0 and <= max_gram".into(),
+                ));
+            }
+            if !(*threshold > 0.0 && *threshold <= 1.0) {
+                return Err(ScrutariError::InvalidArgument(
+                    "threshold must be in (0, 1]".into(),
+                ));
+            }
+            if text.is_empty() || std::str::from_utf8(text).is_err() {
+                return Err(ScrutariError::InvalidArgument(
+                    "ngram text must be non-empty valid UTF-8".into(),
+                ));
             }
         }
     }
@@ -330,6 +367,47 @@ pub fn execute_segment<'a>(
                 iters.push(execute_segment(seg, s, scorer_kind)?);
             }
             Ok(Box::new(iterator::MinMatch::new(iters, *min_match)))
+        }
+        Query::NgramSimilarity {
+            field,
+            text,
+            min_gram,
+            max_gram,
+            threshold,
+        } => {
+            // 查询文本 ngram 化（UTF-8 字符粒度、无 marker、去重）
+            let s = std::str::from_utf8(text).expect("prepare validated utf-8");
+            let opts = crate::analysis::ngram::NgramOptions {
+                min_gram: *min_gram,
+                max_gram: *max_gram,
+                preserve_original: false,
+                binary: false,
+                start_marker: String::new(),
+                end_marker: String::new(),
+            };
+            let mut stream = crate::analysis::ngram::NgramStream::new(opts)
+                .map_err(|e| ScrutariError::InvalidArgument(format!("ngram: {e}")))?;
+            if !stream.reset(s.as_bytes()) {
+                return Ok(Box::new(iterator::EmptyIterator::new()));
+            }
+            let mut grams: std::collections::BTreeSet<Vec<u8>> = std::collections::BTreeSet::new();
+            while let Some(tok) = stream.next() {
+                grams.insert(tok.term.clone());
+            }
+            if grams.is_empty() {
+                return Ok(Box::new(iterator::EmptyIterator::new()));
+            }
+            // 阈值 → min_match（命中 ngram 数 / distinct 总数 ≥ threshold）
+            let min_match = ((*threshold * grams.len() as f32).ceil() as usize).max(1);
+            let subs: Vec<Query> = grams
+                .into_iter()
+                .map(|g| Query::Term {
+                    field: field.clone(),
+                    term: g,
+                    boost: 1.0,
+                })
+                .collect();
+            execute_segment(seg, &Query::MinMatch { subs, min_match }, scorer_kind)
         }
         Query::Prefix { field, prefix } => {
             let Some(fid) = seg.meta().field_by_name(field).map(|f| f.id) else {
