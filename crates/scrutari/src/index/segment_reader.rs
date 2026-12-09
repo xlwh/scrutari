@@ -36,6 +36,8 @@ pub struct SegmentReader {
     stored: Option<parking_lot::Mutex<StoredFieldsReader>>,
     /// norms 切片（按 field id 下标）。
     norms: Vec<Option<FileSlice>>,
+    /// fastfield 数值列（按 field id 下标；D6，M5a）。
+    fastfields: Vec<Option<crate::formats::fastfield::FastFieldReader>>,
     /// per-doc tick 列（u64 LE × doc_count；M3 删除语义依赖）。
     ticks: Option<FileSlice>,
     mask: Option<DocsMask>,
@@ -96,6 +98,18 @@ impl SegmentReader {
                 None
             });
         }
+        let mut fastfields = Vec::with_capacity(meta.fields.len());
+        for f in &meta.fields {
+            let path = format!("{seg}.ff{}", f.id);
+            fastfields.push(if meta.files.contains(&path) {
+                let full = dir.open_read(Path::new(&path))?;
+                Some(crate::formats::fastfield::FastFieldReader::open(
+                    full, verify,
+                )?)
+            } else {
+                None
+            });
+        }
         let ticks_path = format!("{seg}.ticks");
         let ticks = if meta.files.contains(&ticks_path) {
             let full = dir.open_read(Path::new(&ticks_path))?;
@@ -127,6 +141,7 @@ impl SegmentReader {
             pay_slice,
             stored,
             norms,
+            fastfields,
             ticks,
             mask,
         })
@@ -304,6 +319,13 @@ impl SegmentReader {
         let mut b = [0u8; 8];
         slice.read_at(doc as u64 * 8, &mut b)?;
         Ok(Some(u64::from_le_bytes(b)))
+    }
+
+    /// fastfield 数值列（D6；无该列 → None）。
+    pub fn fastfield(&self, field_id: u32) -> Option<&crate::formats::fastfield::FastFieldReader> {
+        self.fastfields
+            .get(field_id as usize)
+            .and_then(|o| o.as_ref())
     }
 
     /// 字段统计：(docs_with_field, total_term_freq)（BM25 idf/avg_len）。

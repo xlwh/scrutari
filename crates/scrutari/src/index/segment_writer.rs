@@ -121,6 +121,52 @@ impl SegmentWriter {
         Ok(())
     }
 
+    /// 为当前 doc 设置 fastfield 数值（字段须声明 values 特征且类型一致；
+    /// 未设置的 doc = 零值，显式设置记录进存在性位图）。
+    pub fn add_value(
+        &mut self,
+        field: u32,
+        value: crate::formats::fastfield::FFValue,
+    ) -> Result<()> {
+        let doc = self.require_doc();
+        let Some(ff) = self.fields[field as usize].features.values else {
+            return Err(ScrutariError::InvalidArgument(format!(
+                "field {field} has no fastfield feature"
+            )));
+        };
+        let type_ok = matches!(
+            (ff, value),
+            (
+                crate::formats::fastfield::FFType::U32,
+                crate::formats::fastfield::FFValue::U32(_)
+            ) | (
+                crate::formats::fastfield::FFType::U64,
+                crate::formats::fastfield::FFValue::U64(_)
+            ) | (
+                crate::formats::fastfield::FFType::I64,
+                crate::formats::fastfield::FFValue::I64(_)
+            ) | (
+                crate::formats::fastfield::FFType::F64,
+                crate::formats::fastfield::FFValue::F64(_)
+            ) | (
+                crate::formats::fastfield::FFType::Bool,
+                crate::formats::fastfield::FFValue::Bool(_)
+            )
+        );
+        if !type_ok {
+            return Err(ScrutariError::InvalidArgument(format!(
+                "value type mismatch for field {field} ({ff:?})"
+            )));
+        }
+        let fbuf = &mut self.fields[field as usize];
+        if (fbuf.values.len() as u32) < doc + 1 {
+            fbuf.values.resize(doc as usize + 1, ff.zero());
+        }
+        fbuf.values[doc as usize] = value;
+        fbuf.ff_exists.insert(doc);
+        Ok(())
+    }
+
     /// 为当前 doc 追加 stored 字段值。
     pub fn add_stored(&mut self, field_id: u16, value: &[u8]) {
         self.require_doc();
@@ -155,6 +201,9 @@ impl SegmentWriter {
                 pos: f.pos,
                 offsets: f.offsets,
                 norms: f.norms,
+                values: f
+                    .ff_type
+                    .and_then(crate::formats::fastfield::FFType::from_u8),
             };
             self.field_or_register(&f.name, features)
                 .expect("ensure_fields: id alignment");
@@ -273,6 +322,24 @@ impl SegmentWriter {
             files.push(name);
         }
 
+        // ---- fastfields（数值 doc values，D6）----
+        for (fid, fbuf) in self.fields.iter().enumerate() {
+            let Some(ff) = fbuf.features.values else {
+                continue;
+            };
+            let mut fw = crate::formats::fastfield::FastFieldWriter::new(ff);
+            // 稠密语义：未设置 doc = 零值
+            let mut vals = fbuf.values.clone();
+            vals.resize(self.doc_count as usize, ff.zero());
+            for v in &vals {
+                fw.add(*v);
+            }
+            let bytes = fw.finish();
+            let name = format!("{seg}.ff{fid}");
+            write_bytes_file(dir, &name, &bytes)?;
+            files.push(name);
+        }
+
         // ---- stored ----
         if !self.stored.is_empty() {
             let mut sw = StoredFieldsWriter::new();
@@ -307,6 +374,7 @@ impl SegmentWriter {
                     FieldMeta {
                         docs_with_field: f.docs_with_field,
                         total_term_freq: f.total_term_freq,
+                        ff_type: f.features.values.map(|t| t.as_u8()),
                         ..FieldMeta::new(
                             fid as u32,
                             name,

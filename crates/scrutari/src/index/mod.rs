@@ -22,6 +22,8 @@ pub struct FieldFeatures {
     pub offsets: bool,
     /// 记录 norms（1 字节/文档）。
     pub norms: bool,
+    /// fastfield 稠密数值列类型（None = 无；M5a D6）。
+    pub values: Option<crate::formats::fastfield::FFType>,
 }
 
 impl FieldFeatures {
@@ -32,6 +34,18 @@ impl FieldFeatures {
             pos: true,
             offsets: false,
             norms: true,
+            values: None,
+        }
+    }
+
+    /// 数值字段：仅 fastfield 列（无 postings/pos/norms）。
+    pub fn value(t: crate::formats::fastfield::FFType) -> Self {
+        FieldFeatures {
+            freq: false,
+            pos: false,
+            offsets: false,
+            norms: false,
+            values: Some(t),
         }
     }
 }
@@ -110,6 +124,10 @@ pub struct FieldBuf {
     pub norms: Vec<u8>,
     /// 特征。
     pub features: FieldFeatures,
+    /// fastfield 稠密数值缓冲（按 doc 顺序；未设置 doc = 零值）。
+    pub values: Vec<crate::formats::fastfield::FFValue>,
+    /// 显式设置过数值的 doc（column_existence，M5b）。
+    pub ff_exists: roaring::RoaringBitmap,
     /// 有 token 的文档数（BM25 idf）。
     pub docs_with_field: u32,
     /// 总出现次数（BM25 avg_len）。
@@ -125,6 +143,8 @@ impl FieldBuf {
             terms: HashMap::new(),
             norms: Vec::new(),
             features,
+            values: Vec::new(),
+            ff_exists: roaring::RoaringBitmap::new(),
             docs_with_field: 0,
             total_term_freq: 0,
             last_counted_doc: u32::MAX,

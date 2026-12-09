@@ -36,6 +36,8 @@ fn build_index() -> (Arc<IndexWriter>, scrutari::index::IndexReader) {
             pos: false,
             offsets: false,
             norms: false,
+
+            values: None,
         },
     )
     .unwrap();

@@ -15,6 +15,9 @@ pub struct FieldMeta {
     pub offsets: bool,
     /// 是否有 norms 列。
     pub norms: bool,
+    /// fastfield 数值列类型判别值（None = 无；Some = crate::formats::fastfield::FFType::as_u8）。
+    #[serde(default)]
+    pub ff_type: Option<u8>,
     /// 该字段有 token 的文档数（BM25 idf 用）。
     #[serde(default)]
     pub docs_with_field: u32,
@@ -24,7 +27,7 @@ pub struct FieldMeta {
 }
 
 impl FieldMeta {
-    /// 构造字段元信息。
+    /// 构造字段元信息（无 fastfield）。
     pub fn new(id: u32, name: impl Into<String>, pos: bool, offsets: bool, norms: bool) -> Self {
         FieldMeta {
             id,
@@ -32,6 +35,7 @@ impl FieldMeta {
             pos,
             offsets,
             norms,
+            ff_type: None,
             docs_with_field: 0,
             total_term_freq: 0,
         }

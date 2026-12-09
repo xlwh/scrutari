@@ -37,6 +37,8 @@ fn build() -> (
             pos: false,
             offsets: false,
             norms: false,
+
+            values: None,
         },
     )
     .unwrap();
@@ -48,6 +50,8 @@ fn build() -> (
             pos: false,
             offsets: false,
             norms: false,
+
+            values: None,
         },
     )
     .unwrap();

@@ -40,6 +40,8 @@ fn declare_fields(w: &IndexWriter) {
             pos: false,
             offsets: false,
             norms: false,
+
+            values: None,
         },
     )
     .unwrap();
@@ -439,4 +441,74 @@ fn test_commit_during_active_writing() {
         written,
         "边界后的文档最终全部提交"
     );
+}
+
+// ---- M5a：fastfield 数值 doc values（D6） ----
+
+use scrutari::formats::fastfield::{FFType, FFValue};
+
+#[test]
+fn test_fastfield_values_roundtrip() {
+    let tmp = TempDir::new().unwrap();
+    let dir = Box::new(FsDirectory::new(tmp.path()).unwrap());
+    let w = IndexWriter::open(dir, IndexOptions::default()).unwrap();
+    declare_fields(&w);
+    w.declare_field("num", FieldFeatures::value(FFType::U64))
+        .unwrap();
+
+    let mut b = w.get_batch();
+    for i in 0..10u64 {
+        b.start_doc();
+        b.add_tokens("pk", &analyze(&format!("k{i}"))).unwrap();
+        b.add_value("num", FFValue::U64(i * 1000)).unwrap();
+        b.end_doc();
+    }
+    // 未设置数值的 doc（稠密语义 = 零值）
+    b.start_doc();
+    b.add_tokens("pk", &analyze("k_novalue")).unwrap();
+    b.end_doc();
+    w.commit().unwrap();
+
+    let reader = w.open_reader().unwrap();
+    let snap = reader.snapshot();
+    let fid = snap.field_id("num").expect("num field");
+    let mut checked = 0;
+    for seg in snap.segments() {
+        let ff = seg.fastfield(fid).expect("ff column present");
+        assert_eq!(ff.ff_type(), FFType::U64);
+        for doc in 0..seg.doc_count() {
+            let masked = seg.docs_mask().map(|m| m.contains(doc)).unwrap_or(false);
+            if masked {
+                continue;
+            }
+            // 按写入顺序：前 10 个 doc 有值，最后一个未设置
+            let expected = if doc < 10 {
+                FFValue::U64(doc as u64 * 1000)
+            } else {
+                FFValue::U64(0)
+            };
+            assert_eq!(ff.get(doc).unwrap(), expected, "doc {doc}");
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 11);
+}
+
+#[test]
+fn test_fastfield_type_mismatch_rejected() {
+    let tmp = TempDir::new().unwrap();
+    let dir = Box::new(FsDirectory::new(tmp.path()).unwrap());
+    let w = IndexWriter::open(dir, IndexOptions::default()).unwrap();
+    declare_fields(&w);
+    w.declare_field("num", FieldFeatures::value(FFType::U64))
+        .unwrap();
+    // 无 values 特征的字段拒绝 add_value
+    let mut b = w.get_batch();
+    b.start_doc();
+    b.add_tokens("pk", &analyze("k1")).unwrap();
+    assert!(b.add_value("pk", FFValue::U64(1)).is_err());
+    // 类型不匹配拒绝
+    assert!(b.add_value("num", FFValue::U32(1)).is_err());
+    b.end_doc();
+    w.commit().unwrap();
 }

@@ -75,6 +75,9 @@ impl SegmentCtx {
                 pos: f.pos,
                 offsets: f.offsets,
                 norms: f.norms,
+                values: f
+                    .ff_type
+                    .and_then(crate::formats::fastfield::FFType::from_u8),
             };
             // id 已由全局注册表固定；此处按全局 id 顺序注册
             writer
@@ -178,6 +181,9 @@ impl IndexWriter {
                 pos: have.pos,
                 offsets: have.offsets,
                 norms: have.norms,
+                values: have
+                    .ff_type
+                    .and_then(crate::formats::fastfield::FFType::from_u8),
             };
             if have_f != features {
                 return Err(ScrutariError::InvalidArgument(format!(
@@ -188,13 +194,10 @@ impl IndexWriter {
         }
         let id = map.len() as u32;
         map.insert(name.to_string(), id);
-        self.inner.fields.write().push(FieldMeta::new(
-            id,
-            name,
-            features.pos,
-            features.offsets,
-            features.norms,
-        ));
+        self.inner.fields.write().push(FieldMeta {
+            ff_type: features.values.map(|t| t.as_u8()),
+            ..FieldMeta::new(id, name, features.pos, features.offsets, features.norms)
+        });
         Ok(id)
     }
 
@@ -481,13 +484,10 @@ impl WriterBatch {
         }
         let id = map.len() as u32;
         map.insert(name.to_string(), id);
-        self.writer.fields.write().push(FieldMeta::new(
-            id,
-            name,
-            features.pos,
-            features.offsets,
-            features.norms,
-        ));
+        self.writer.fields.write().push(FieldMeta {
+            ff_type: features.values.map(|t| t.as_u8()),
+            ..FieldMeta::new(id, name, features.pos, features.offsets, features.norms)
+        });
         Ok(id)
     }
 
@@ -539,6 +539,24 @@ impl WriterBatch {
         let mut st = self.state.lock();
         st.active.writer.ensure_fields(&self.writer.fields.read());
         st.active.writer.set_norm(fid, value)
+    }
+
+    /// 为当前 doc 设置 fastfield 数值（字段须声明 values 特征且类型一致）。
+    pub fn add_value(
+        &mut self,
+        field: &str,
+        value: crate::formats::fastfield::FFValue,
+    ) -> Result<()> {
+        let fid = self
+            .writer
+            .fields_map
+            .read()
+            .get(field)
+            .copied()
+            .ok_or_else(|| ScrutariError::InvalidArgument(format!("undeclared field '{field}'")))?;
+        let mut st = self.state.lock();
+        st.active.writer.ensure_fields(&self.writer.fields.read());
+        st.active.writer.add_value(fid, value)
     }
 
     /// 为当前 doc 追加 stored 字段值。

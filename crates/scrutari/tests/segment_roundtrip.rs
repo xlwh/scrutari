@@ -47,6 +47,8 @@ fn write_segment(dir: &dyn Directory, docs: &[DocSpec], seg: &str) -> SegmentMet
                 pos: true,
                 offsets: true,
                 norms: true,
+
+                values: None,
             },
         )
         .unwrap();

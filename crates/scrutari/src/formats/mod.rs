@@ -4,6 +4,7 @@
 //! - header：`[u32 magic][u8 format_ver][u8 file_kind][u32 header_len][payload]`
 //! - footer：`[u32 footer_magic][u32 crc32c(body)]`（body = header 结束到 footer 前）
 
+pub mod fastfield;
 pub mod meta;
 pub mod postings;
 pub mod stored;
@@ -43,6 +44,10 @@ pub enum FileKind {
     Mask = 8,
     /// per-doc tick 列。
     Ticks = 9,
+    /// fastfield 稠密数值列（D6）。
+    Fastfield = 10,
+    /// per-field 存在性位图（M5b）。
+    Existence = 11,
 }
 
 pub const HEADER_LEN: usize = 4 + 1 + 1 + 4;
