@@ -196,6 +196,42 @@ impl SegmentReader {
         Ok(entries.into_iter().find(|e| e.term == term))
     }
 
+    /// 收集字段中所有匹配自动机的 term（M4b 多词查询：prefix/wildcard/fuzzy/range）。
+    pub fn terms_matching<A: fst::Automaton>(
+        &self,
+        field_id: u32,
+        aut: &A,
+    ) -> Result<Vec<TermEntry>> {
+        use fst::{IntoStreamer, Streamer};
+        let prefix = field_id.to_be_bytes().to_vec();
+        // 实现：range ge(field 前缀) + 逐 term 自动机走查
+        //（M4c 优化：fst search 与前缀自动机并交，直接跳过不匹配子树）
+        let mut out = Vec::new();
+        let mut stream = self.fst.range().ge(prefix.clone()).into_stream();
+        while let Some((key, block_idx)) = stream.next() {
+            if !key.starts_with(&prefix) {
+                break;
+            }
+            let term = &key[prefix.len()..];
+            let mut st = aut.start();
+            let mut ok = true;
+            for &b in term {
+                st = aut.accept(&st, b);
+                if !aut.can_match(&st) {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok && aut.is_match(&st) {
+                let (_, entries) = self.terms.block(block_idx as usize)?;
+                if let Some(e) = entries.into_iter().find(|e| e.term == term) {
+                    out.push(e);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// 字段全部 term 的顺序迭代器（fst range + 块扫描）。
     pub fn terms_iter(&self, field_id: u32) -> Result<TermIter<'_>> {
         let prefix = field_id.to_be_bytes().to_vec();
@@ -303,6 +339,19 @@ impl SegmentReader {
     /// doc 是否被 docs_mask 遮蔽。
     pub fn is_masked(&self, doc: u32) -> bool {
         self.mask.as_ref().map(|m| m.contains(doc)).unwrap_or(false)
+    }
+
+    /// fst range builder（field 前缀起点；多词/range 查询用）。
+    pub fn fst_range_ge(
+        &self,
+        prefix: Vec<u8>,
+    ) -> fst::map::StreamBuilder<'_, fst::automaton::AlwaysMatch> {
+        self.fst.range().ge(prefix)
+    }
+
+    /// 读取 term 块（多词/range 查询用）。
+    pub fn terms_block(&self, block_idx: usize) -> Result<(u32, Vec<TermEntry>)> {
+        self.terms.block(block_idx)
     }
 
     /// 底层目录（index 层做 cleaner / 迁移用）。

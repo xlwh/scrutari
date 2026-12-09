@@ -1,6 +1,8 @@
 //! 查询引擎：Query DSL + per-segment 执行 + TopK 归并（M4a 核心：term/all/布尔）。
 
+pub mod automaton;
 pub mod iterator;
+pub mod multi;
 pub mod scorer;
 
 use crate::error::{Result, ScrutariError};
@@ -40,6 +42,38 @@ pub enum Query {
     Not { incl: Box<Query>, excl: Box<Query> },
     /// 常数提升。
     Boost { inner: Box<Query>, boost: f32 },
+    /// 多 term 并集（by_terms）。
+    Terms { field: String, terms: Vec<Vec<u8>> },
+    /// min_match：≥ min_match 个子查询命中。
+    MinMatch { subs: Vec<Query>, min_match: usize },
+    /// 前缀。
+    Prefix { field: String, prefix: Vec<u8> },
+    /// 通配符（`*` / `?`）。
+    Wildcard { field: String, pattern: Vec<u8> },
+    /// 编辑距离（Levenshtein ≤ max_edits）。
+    Fuzzy {
+        field: String,
+        term: Vec<u8>,
+        max_edits: u8,
+    },
+    /// term 字节序范围。
+    Range {
+        field: String,
+        low: Option<Vec<u8>>,
+        high: Option<Vec<u8>>,
+        include_low: bool,
+        include_high: bool,
+    },
+    /// 数值范围（zvfloat 顺序保持字节 → Range）。
+    GranularRange {
+        field: String,
+        low: Option<f64>,
+        high: Option<f64>,
+        include_low: bool,
+        include_high: bool,
+    },
+    /// 短语（连续位置）。
+    Phrase { field: String, terms: Vec<Vec<u8>> },
 }
 
 /// 搜索选项。
@@ -96,6 +130,58 @@ pub fn prepare(query: &Query) -> Result<PreparedQuery> {
         }
         Query::Boost { inner, .. } => {
             prepare(inner)?;
+        }
+        Query::Terms { field, terms } => {
+            if field.is_empty() || terms.is_empty() {
+                return Err(ScrutariError::InvalidArgument(
+                    "terms query requires field/terms".into(),
+                ));
+            }
+        }
+        Query::MinMatch { subs, min_match } => {
+            if *min_match == 0 {
+                return Err(ScrutariError::InvalidArgument(
+                    "min_match must be > 0".into(),
+                ));
+            }
+            for s in subs {
+                prepare(s)?;
+            }
+        }
+        Query::Prefix { field, prefix } => {
+            if field.is_empty() || prefix.is_empty() {
+                return Err(ScrutariError::InvalidArgument(
+                    "prefix requires field/prefix".into(),
+                ));
+            }
+        }
+        Query::Wildcard { field, pattern } => {
+            if field.is_empty() || pattern.is_empty() {
+                return Err(ScrutariError::InvalidArgument(
+                    "wildcard requires field/pattern".into(),
+                ));
+            }
+        }
+        Query::Fuzzy { field, term, .. } => {
+            if field.is_empty() || term.is_empty() {
+                return Err(ScrutariError::InvalidArgument(
+                    "fuzzy requires field/term".into(),
+                ));
+            }
+        }
+        Query::Range { field, .. } | Query::GranularRange { field, .. } => {
+            if field.is_empty() {
+                return Err(ScrutariError::InvalidArgument(
+                    "range requires field".into(),
+                ));
+            }
+        }
+        Query::Phrase { field, terms } => {
+            if field.is_empty() || terms.is_empty() {
+                return Err(ScrutariError::InvalidArgument(
+                    "phrase requires field/terms".into(),
+                ));
+            }
         }
         Query::All => {}
     }
@@ -187,7 +273,194 @@ pub fn execute_segment<'a>(
                 boost: b,
             }))
         }
+        Query::Terms { field, terms } => {
+            if terms.is_empty() {
+                return Ok(Box::new(iterator::EmptyIterator::new()));
+            }
+            let or: Vec<Query> = terms
+                .iter()
+                .map(|t| Query::Term {
+                    field: field.clone(),
+                    term: t.clone(),
+                    boost: 1.0,
+                })
+                .collect();
+            execute_segment(seg, &Query::Or(or), scorer_kind)
+        }
+        Query::MinMatch { subs, min_match } => {
+            let mut iters = Vec::with_capacity(subs.len());
+            for s in subs {
+                iters.push(execute_segment(seg, s, scorer_kind)?);
+            }
+            Ok(Box::new(iterator::MinMatch::new(iters, *min_match)))
+        }
+        Query::Prefix { field, prefix } => {
+            let Some(fid) = seg.meta().field_by_name(field).map(|f| f.id) else {
+                return Ok(Box::new(iterator::EmptyIterator::new()));
+            };
+            let aut = automaton::prefix_automaton(prefix);
+            let entries = seg.terms_matching(fid, &aut)?;
+            let metas: Vec<(Vec<u8>, TermMeta)> =
+                entries.into_iter().map(|e| (e.term, e.meta)).collect();
+            let scorer_for = make_scorer_for(seg, fid, scorer_kind);
+            multi::multi_term_union(seg, metas, scorer_for, fid)
+        }
+        Query::Wildcard { field, pattern } => {
+            let Some(fid) = seg.meta().field_by_name(field).map(|f| f.id) else {
+                return Ok(Box::new(iterator::EmptyIterator::new()));
+            };
+            let Some(aut) = automaton::WildcardAutomaton::new(pattern) else {
+                return Err(ScrutariError::InvalidArgument(
+                    "wildcard pattern > 64 bytes".into(),
+                ));
+            };
+            let entries = seg.terms_matching(fid, &aut)?;
+            let metas: Vec<(Vec<u8>, TermMeta)> =
+                entries.into_iter().map(|e| (e.term, e.meta)).collect();
+            let scorer_for = make_scorer_for(seg, fid, scorer_kind);
+            multi::multi_term_union(seg, metas, scorer_for, fid)
+        }
+        Query::Fuzzy {
+            field,
+            term,
+            max_edits,
+        } => {
+            let Some(fid) = seg.meta().field_by_name(field).map(|f| f.id) else {
+                return Ok(Box::new(iterator::EmptyIterator::new()));
+            };
+            let term_str = String::from_utf8_lossy(term).into_owned();
+            let aut = automaton::FuzzyAutomaton::new(&term_str, *max_edits);
+            let entries = seg.terms_matching(fid, &aut)?;
+            let metas: Vec<(Vec<u8>, TermMeta)> =
+                entries.into_iter().map(|e| (e.term, e.meta)).collect();
+            let scorer_for = make_scorer_for(seg, fid, scorer_kind);
+            multi::multi_term_union(seg, metas, scorer_for, fid)
+        }
+        Query::Range {
+            field,
+            low,
+            high,
+            include_low,
+            include_high,
+        } => {
+            let Some(fid) = seg.meta().field_by_name(field).map(|f| f.id) else {
+                return Ok(Box::new(iterator::EmptyIterator::new()));
+            };
+            let scorer_for = make_scorer_for(seg, fid, scorer_kind);
+            multi::term_range_union(
+                seg,
+                fid,
+                low.as_deref(),
+                high.as_deref(),
+                *include_low,
+                *include_high,
+                scorer_for,
+            )
+        }
+        Query::GranularRange {
+            field,
+            low,
+            high,
+            include_low,
+            include_high,
+        } => {
+            let Some(fid) = seg.meta().field_by_name(field).map(|f| f.id) else {
+                return Ok(Box::new(iterator::EmptyIterator::new()));
+            };
+            let lo = low.map(crate::common::zv::encode_zvfloat_be);
+            let hi = high.map(crate::common::zv::encode_zvfloat_be);
+            let scorer_for = make_scorer_for(seg, fid, scorer_kind);
+            multi::term_range_union(
+                seg,
+                fid,
+                lo.as_ref().map(|b| b.as_slice()),
+                hi.as_ref().map(|b| b.as_slice()),
+                *include_low,
+                *include_high,
+                scorer_for,
+            )
+        }
+        Query::Phrase { field, terms } => {
+            if terms.is_empty() {
+                return Ok(Box::new(iterator::EmptyIterator::new()));
+            }
+            if terms.len() == 1 {
+                return execute_segment(
+                    seg,
+                    &Query::Term {
+                        field: field.clone(),
+                        term: terms[0].clone(),
+                        boost: 1.0,
+                    },
+                    scorer_kind,
+                );
+            }
+            let Some(fid) = seg.meta().field_by_name(field).map(|f| f.id) else {
+                return Ok(Box::new(iterator::EmptyIterator::new()));
+            };
+            let mut metas = Vec::with_capacity(terms.len());
+            for t in terms {
+                let Some(m) = seg.term_info(fid, t)? else {
+                    return Ok(Box::new(iterator::EmptyIterator::new()));
+                };
+                metas.push(m);
+            }
+            let lead = TermLeaf::new(
+                seg,
+                fid,
+                metas[0],
+                make_scorer_for(seg, fid, scorer_kind)(fid, &metas[0]),
+                true,
+            );
+            let mut followers: Vec<Box<dyn DocIterator + Send>> =
+                Vec::with_capacity(metas.len() - 1);
+            for m in &metas[1..] {
+                followers.push(Box::new(TermLeaf::new(
+                    seg,
+                    fid,
+                    *m,
+                    make_scorer_for(seg, fid, scorer_kind)(fid, m),
+                    true,
+                )));
+            }
+            Ok(Box::new(multi::PhraseIterator::new(
+                lead,
+                followers,
+                Box::new(move |freq, doc| phrase_score(seg, fid, freq, doc, scorer_kind)),
+            )))
+        }
     }
+}
+
+/// term 打分闭包类型（freq + doc → score）。
+pub type ScoreFn<'a> = Box<dyn Fn(u32, DocId) -> f32 + Send + 'a>;
+
+/// term meta → 打分闭包工厂。
+pub type ScorerFactory<'a> = Box<dyn Fn(u32, &TermMeta) -> ScoreFn<'a> + 'a>;
+
+/// 为段+字段构造「term meta → 打分闭包」工厂（闭包借用 seg，生命周期随查询调用）。
+fn make_scorer_for<'a>(
+    seg: &'a SegmentReader,
+    field_id: u32,
+    kind: ScorerKind,
+) -> ScorerFactory<'a> {
+    Box::new(move |_fid: u32, meta: &TermMeta| {
+        let sc = TermScorer::new(seg, field_id, meta.docs_count, kind, 1.0);
+        Box::new(move |freq, doc| sc.score(seg, field_id, freq, doc)) as ScoreFn<'a>
+    })
+}
+
+/// phrase 打分：phrase_freq 作为合成 tf 走 BM25/TFIDF（stats 以 lead 词近似，M4c 精确化）。
+fn phrase_score(
+    seg: &SegmentReader,
+    field_id: u32,
+    phrase_freq: u32,
+    doc: u32,
+    kind: ScorerKind,
+) -> f32 {
+    let (docs_with_field, _) = seg.field_stats(field_id);
+    let sc = TermScorer::new(seg, field_id, docs_with_field, kind, 1.0);
+    sc.score(seg, field_id, phrase_freq.max(1), doc)
 }
 
 /// boost 包装迭代器。

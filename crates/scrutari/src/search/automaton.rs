@@ -1,0 +1,171 @@
+//! 查询自动机：通配符（NFA 位集状态机）/ 前缀 / 编辑距离（fuzzy）。
+//!
+//! 全部实现 `fst::Automaton`，直接在 term FST 上流式求交（设计决策 D15）。
+
+/// 通配符自动机：`*`（任意字节序列，含空）与 `?`（恰好一字节），其余字面匹配。
+///
+/// 状态 = u64 位集（激活的 pattern 位置；pattern ≤ 64 字节）。
+#[derive(Debug, Clone)]
+pub struct WildcardAutomaton {
+    pattern: Vec<u8>,
+    /// 有 `*` 时需要 epsilon 闭包传播。
+    has_star: bool,
+}
+
+impl WildcardAutomaton {
+    /// 构造；pattern 超过 64 字节时返回 None（退化为精确/前缀由调用方处理）。
+    pub fn new(pattern: &[u8]) -> Option<Self> {
+        if pattern.len() > 64 {
+            return None;
+        }
+        Some(WildcardAutomaton {
+            pattern: pattern.to_vec(),
+            has_star: pattern.contains(&b'*'),
+        })
+    }
+}
+
+/// 通配符状态：激活位置位集。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WildcardState(u64);
+
+impl WildcardState {
+    fn start(pattern: &[u8]) -> Self {
+        let mut s = 1u64; // 位置 0 激活
+        if !pattern.is_empty() && pattern[0] == b'*' {
+            s |= 2; // '*' 可匹配空 → 位置 1 亦激活
+        }
+        WildcardState(s)
+    }
+
+    fn epsilon_closure(pattern: &[u8], mut s: u64) -> u64 {
+        if !pattern.contains(&b'*') {
+            return s;
+        }
+        loop {
+            let mut next = s;
+            for (p, &pc) in pattern.iter().enumerate() {
+                if s & (1u64 << p) != 0 && pc == b'*' {
+                    next |= 1u64 << (p + 1);
+                }
+            }
+            if next == s {
+                return s;
+            }
+            s = next;
+        }
+    }
+}
+
+impl fst::Automaton for WildcardAutomaton {
+    type State = WildcardState;
+
+    fn start(&self) -> Self::State {
+        WildcardState::start(&self.pattern)
+    }
+
+    fn is_match(&self, state: &Self::State) -> bool {
+        state.0 & (1u64 << self.pattern.len()) != 0
+    }
+
+    fn can_match(&self, state: &Self::State) -> bool {
+        state.0 != 0
+    }
+
+    fn accept(&self, state: &Self::State, byte: u8) -> Self::State {
+        let mut next = 0u64;
+        for (p, &pc) in self.pattern.iter().enumerate() {
+            if state.0 & (1u64 << p) == 0 {
+                continue;
+            }
+            match pc {
+                b'*' => next |= 1u64 << p, // '*' 吞掉该字节
+                b'?' => next |= 1u64 << (p + 1),
+                c if c == byte => next |= 1u64 << (p + 1),
+                _ => {}
+            }
+        }
+        let _ = self.has_star;
+        WildcardState(WildcardState::epsilon_closure(&self.pattern, next))
+    }
+}
+
+/// 前缀自动机（状态 = 已匹配前缀长度；u16::MAX = 死态）。
+#[derive(Debug, Clone)]
+pub struct PrefixAutomaton {
+    prefix: Vec<u8>,
+}
+
+impl fst::Automaton for PrefixAutomaton {
+    type State = u16;
+
+    fn start(&self) -> Self::State {
+        0
+    }
+
+    fn is_match(&self, state: &Self::State) -> bool {
+        (*state as usize) >= self.prefix.len()
+    }
+
+    fn can_match(&self, state: &Self::State) -> bool {
+        *state != u16::MAX
+    }
+
+    fn accept(&self, state: &Self::State, byte: u8) -> Self::State {
+        let i = *state as usize;
+        if i >= self.prefix.len() {
+            return *state; // 已越过前缀，永真
+        }
+        if self.prefix[i] == byte {
+            (i + 1) as u16
+        } else {
+            u16::MAX
+        }
+    }
+}
+
+/// 前缀自动机构造。
+pub fn prefix_automaton(prefix: &[u8]) -> PrefixAutomaton {
+    PrefixAutomaton {
+        prefix: prefix.to_vec(),
+    }
+}
+
+/// fuzzy 自动机（编辑距离 DFA；池化 builder 由调用方持有）。
+pub struct FuzzyAutomaton {
+    dfa: levenshtein_automata::DFA,
+}
+
+impl FuzzyAutomaton {
+    /// 构造编辑距离 ≤ `max_edits` 的自动机（1 或 2；transposition 关闭，
+    /// 对齐 iresearch by_edit_distance 的 Levenshtein 语义）。
+    pub fn new(term: &str, max_edits: u8) -> Self {
+        let builder = match max_edits {
+            0 | 1 => levenshtein_automata::LevenshteinAutomatonBuilder::new(1, false),
+            _ => levenshtein_automata::LevenshteinAutomatonBuilder::new(2, false),
+        };
+        FuzzyAutomaton {
+            dfa: builder.build_dfa(term),
+        }
+    }
+}
+
+impl fst::Automaton for FuzzyAutomaton {
+    type State = <levenshtein_automata::DFA as fst::Automaton>::State;
+
+    fn start(&self) -> Self::State {
+        fst::Automaton::start(&self.dfa)
+    }
+
+    fn is_match(&self, state: &Self::State) -> bool {
+        fst::Automaton::is_match(&self.dfa, state)
+    }
+
+    fn can_match(&self, state: &Self::State) -> bool {
+        fst::Automaton::can_match(&self.dfa, state)
+    }
+
+    fn accept(&self, state: &Self::State, byte: u8) -> Self::State {
+        fst::Automaton::accept(&self.dfa, state, byte)
+    }
+}

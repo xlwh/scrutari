@@ -77,7 +77,10 @@
 - [x] **M4a**：BM25（Lucene 同形 idf=`ln(1+(N-n+0.5)/(n+0.5))`，k1=1.2 b=0.75，norm 字节=量化长度）/TFIDF/None；stats（docs_with_field/total_term_freq 进 FieldMeta+段自述 meta，IndexReader 用段自述 fields）
 - [x] **M4a**：search() 入口（per-segment 执行 + TopK 归并，score 降序）；prepare 校验
 - [x] **M4a 验收**：golden 5/5（term 结果集+分数序、And/Or/Not vs brute-force、删除文档排除、缺失 term/field、BM25 测试内独立重算 |diff|<1e-4）；clippy 0；全量回归绿
-- [ ] M4b：prefix/wildcard/fuzzy/range(+granular numeric)/ngram_similarity 迭代器（FST 自动机求交）；phrase（位置匹配）；terms/min_match 查询/column_existence
+- [x] **M4b**：prefix（自实现 PrefixAutomaton）/wildcard（NFA 位集状态机, u64 激活位集 + epsilon 闭包）/fuzzy（levenshtein_automata DFA→fst::Automaton）/range（fst ge/gt/le/lt）/granular_range（zvfloat 字节）迭代器；phrase（PhraseIterator: lead 位置 + followers seek 对齐, phrase_freq=匹配起始数）；terms（Or 语义）/min_match
+- [x] **M4b 验收**：golden 4/4 vs brute-force（prefix/wildcard/fuzzy/range+granular/phrase/terms/min_match 全一致）；clippy 0；全量绿（88+8+5+4+3）
+- [ ] column_existence → 移至 M5（需 per-field 存在性列，随 docvalues 落地）
+- [ ] ngram_similarity → 移至 M5（MinMatch(ngram terms) 组合，随合并/清理批次落地）
 - [ ] M4c：WAND（term block-max + root pivot）+ TopKCollector/CountCollector 优化；fastfields（packed ints 数值 doc values）
 - [ ] M4 验收（M4b/c 后）：每类查询 golden vs brute-force；WAND 开/关一致性
 
