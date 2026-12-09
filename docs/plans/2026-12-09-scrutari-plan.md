@@ -81,7 +81,8 @@
 - [x] **M4b 验收**：golden 4/4 vs brute-force（prefix/wildcard/fuzzy/range+granular/phrase/terms/min_match 全一致）；clippy 0；全量绿（88+8+5+4+3）
 - [ ] column_existence → 移至 M5（需 per-field 存在性列，随 docvalues 落地）
 - [ ] ngram_similarity → 移至 M5（MinMatch(ngram terms) 组合，随合并/清理批次落地）
-- [ ] M4c：WAND（term block-max + root pivot）+ TopKCollector/CountCollector 优化；fastfields（packed ints 数值 doc values）
+- [ ] M4c：WAND（经典 pivot + per-iterator 上界；block-max 细化随 skip norm 界并入 M7）+ TopKCollector/CountCollector
+- [ ] fastfields（packed ints 数值 doc values）→ **范围调整：移至 M5**（与 column_existence 存在性列同批实现，消费方为 M4c→M5 的 range 加速与 M6 SDK；设计文档 D6 不变）
 - [ ] M4 验收（M4b/c 后）：每类查询 golden vs brute-force；WAND 开/关一致性
 
 ### M5 合并、清理与目录治理
