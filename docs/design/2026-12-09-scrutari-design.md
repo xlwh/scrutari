@@ -84,7 +84,7 @@ scrutari/                      # workspace
 ```
 
 - 依赖策略（引擎核心自研 + 成熟 crate）：
-  - `roaring`（docs_mask）、`fst`（词典索引 + fuzzy/wildcard 自动机）、`levenshtein_automata`、`zstd`、`lz4_flex`、`bitpacking`（位打包，SIMD backend）、`unicode-segmentation`/`unicode-normalization`、`rust-stemmers`、`jieba-rs`（feature `chinese`）、`stream-vbyte`（SIMD varint）、`crossbeam-epoch` 可选、`parking_lot`、`serde_json`（meta 兼容冗余）、`crc32c`。
+  - `roaring`（docs_mask）、`fst`（词典索引 + fuzzy/wildcard 自动机）、`levenshtein_automata`、`regex-automata`（M9 regex dense DFA，fst::Automaton 适配）、`zstd`、`lz4_flex`、`bitpacking`（位打包，SIMD backend）、`unicode-segmentation`/`unicode-normalization`、`rust-stemmers`、`jieba-rs`（feature `chinese`）、`stream-vbyte`（SIMD varint）、`crossbeam-epoch` 可选、`parking_lot`、`serde_json`（meta 兼容冗余）、`crc32c`。
   - 不引入 tantivy/mimirsbrunn 等搜索引擎本身；可参考其论文/实现思路（注明于代码注释）。
 
 ## 3. 与 iresearch 逐项对照设计决策
@@ -105,7 +105,7 @@ scrutari/                      # workspace
 | D12 | 并发/MVCC | 手写 ref counting + flush context 池 | `Arc` + `ArcSwap` 快照发布；per-thread writer batch（crossbeam::SegQueue 收集），commit 串行合并段 | 资源开销降，代码量降 |
 | D13 | 合并 | MergeWriter + 外部注入策略 | MergeWriter（doc id 重映射 + live doc 过滤，直拷列）+ 内置策略（tier/size-per-docs/byte size），可插拔 trait | 开箱即用 |
 | D14 | 分析器 | ICU/snowball C 依赖 + 属性虚表 | Rust 生态：UAX#29（unicode-segmentation）+ NFC + lowercase + rust-stemmers + stopwords + jieba-rs；pipeline 为泛型组合器 | 零 C 依赖；同语义保证召回对齐 |
-| D15 | 自动机查询 | openfst/kaldi 封装 | fst crate + levenshtein_automata + 自写 wildcard 自动机，直接流式求交词典 | 内存/延迟双降 |
+| D15 | 自动机查询 | openfst/kaldi 封装 | fst crate + levenshtein_automata + 自写 wildcard 自动机 + regex-automata dense DFA（M9 regex），直接流式求交词典 | 内存/延迟双降 |
 | D16 | 数值索引 | zvlong/zfloat 顺序保持字节 + granular range | 顺序保持字节（对齐语义，保证召回）+ fastfield 加速路径 | 语义对齐 + 更快 |
 
 ## 4. 磁盘格式 v1 详细设计
@@ -150,7 +150,7 @@ scrutari/                      # workspace
 - WAND：term postings 自带 block_max(freq,norm,score)；root 层实现标准 block-max WAND pivot；scorer 合并（Sum/Max/Min）类型化泛型。
 - scorer：`Scorer` trait（`for_field(...)->Box<dyn ScorerExpr>`），内置 BM25（对齐 iresearch BM25 公式与 norm 缓存语义）、TFIDF、Boost；stats 收集（docs_with_field/total_term_freq）在 prepare 阶段完成。
 - collector：`TopKCollector`（bounded min-heap + WAND 联动推进）、`CountCollector`、`DoNothingCollector`；支持自定义 `Collector` trait。
-- query DSL（对齐 §1.4 全家族）：term/terms、prefix、wildcard、fuzzy(by_edit_distance)、range(term+numeric 双路径)、granular_range、ngram_similarity、phrase（含位置跳跃）、same_position、and/or/min_match/not、all、column_existence、nested（P2，见里程碑）。
+- query DSL（对齐 §1.4 全家族）：term/terms、prefix、wildcard、fuzzy(by_edit_distance)、range(term+numeric 双路径)、granular_range、ngram_similarity、phrase（含位置跳跃）、same_position、and/or/min_match/not、all、column_existence、nested（P2，见里程碑）；**regex（M9 扩展，iresearch filter 家族之外：全 term 匹配，anchored 起始态 + key 末态 EOI 判定）**。
 
 ## 7. 分析器设计（对标 §1.5，D14）
 

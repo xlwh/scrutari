@@ -1,0 +1,7 @@
+META	num	segs=5	docs=100000	live=100000
+Q	num	range_narrow(val 100..200)	1067.8	1383.9	1058.2	1087.9	1000
+Q	num	range_medium(val 0..10000)	6584.7	8174.0	6471.9	6671.6	1000
+Q	num	range_wide(val 1000..1e6)	3430.1	4342.5	3321.5	3491.9	1000
+Q	num	field_exists(val)	2385.7	3141.5	2268.6	2570.6	1000
+Q	num	term(flag:1)	1202.0	1232.5	1191.8	1205.9	1000
+Q	num	and(range,cat=a)	17913.9	18717.7	17389.9	17862.7	1000

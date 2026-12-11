@@ -1,7 +1,7 @@
 //! 多词与位置查询迭代器：multi-term 并集 / range / phrase（M4b）+ ff range
 //! 快路径（M7c）。
 
-use crate::common::zv::{decode_zvfloat_be, decode_zvlong_be, encode_zvfloat_be, encode_zvlong_be};
+use crate::common::zv::{decode_zvfloat_be, decode_zvlong_be};
 use crate::error::Result;
 use crate::formats::fastfield::{FFType, FastFieldReader, FF_BLOCK};
 use crate::formats::terms::TermMeta;
@@ -36,7 +36,9 @@ pub struct FfRangeIterator<'a> {
     boost: f32,
     avg_len_inv: f32,
     docs_with_field: f32,
-    idf_map: std::collections::HashMap<Vec<u8>, u32>,
+    /// M10f：value(raw u64) → docs_count（原 Vec<u8> 键每 doc to_vec 分配 +
+    /// memcmp 是 range_wide 第一热点 perf 15%+11%；ff 值本身即 u64）。
+    idf_map: std::collections::HashMap<u64, u32>,
     block: usize,
     /// 下一个待加载块（advance 用；初始 0 → 块 0 先加载）。
     next_block: usize,
@@ -98,24 +100,13 @@ impl<'a> FfRangeIterator<'a> {
         }
     }
 
-    fn term_bytes_of(&self, raw: u64) -> Vec<u8> {
-        match self.ff_type {
-            FFType::I64 => encode_zvlong_be(crate::common::varint::zigzag_decode(raw)).to_vec(),
-            FFType::F64 => encode_zvfloat_be(f64::from_bits(raw)).to_vec(),
-            _ => Vec::new(),
-        }
-    }
-
     /// 与 scorer.rs 的 TermScorer::score（freq=1）公式精确一致。
     fn score_for(&self, doc: DocId, raw: u64) -> f32 {
         match self.scorer_kind {
             ScorerKind::None => 0.0,
             ScorerKind::Bm25 | ScorerKind::TfIdf => {
-                let n = self
-                    .idf_map
-                    .get(&self.term_bytes_of(raw))
-                    .copied()
-                    .unwrap_or(1) as f32;
+                // M10f：raw u64 直接查（原 Vec<u8> 键 → to_vec 分配 + memcmp）
+                let n = self.idf_map.get(&raw).copied().unwrap_or(1) as f32;
                 let nf = self.docs_with_field.max(1.0);
                 let idf = (1.0 + (nf - n + 0.5) / (n + 0.5)).ln();
                 let len = match self.seg.norm(self.fid, doc) {
@@ -292,6 +283,9 @@ pub fn ff_range_fastpath<'a>(
             builder.lt(key)
         };
     }
+    // M10f：idf_map 键 = ff raw u64（term 键字节解码回 raw；零分配查找）。
+    // 语义不变式：raw = zigzag_encode(zvlong 解码) / f64 bits（与
+    // term_bytes_of 逆变换一致）。
     let mut idf_map = std::collections::HashMap::new();
     let mut cache = crate::index::segment_reader::TermsBlockCache::new();
     let mut stream = builder.into_stream();
@@ -303,7 +297,19 @@ pub fn ff_range_fastpath<'a>(
             if e.meta.freq_sum != e.meta.docs_count as u64 {
                 return Ok(None); // freq>1 → 回退 term 路径（保打分精确）
             }
-            idf_map.insert(key[prefix.len()..].to_vec(), e.meta.docs_count);
+            let vb = &key[prefix.len()..];
+            let raw = match ff_type {
+                FFType::I64 => match vb.try_into().ok() {
+                    Some(b) => crate::common::varint::zigzag_encode(decode_zvlong_be(b)),
+                    None => return Ok(None), // 键长异常 → 回退 term 路径
+                },
+                FFType::F64 => match vb.try_into().ok() {
+                    Some(b) => decode_zvfloat_be(b).to_bits(),
+                    None => return Ok(None), // 键长异常 → 回退 term 路径
+                },
+                _ => continue,
+            };
+            idf_map.insert(raw, e.meta.docs_count);
         }
     }
     let (docs_with_field, total_term_freq) = seg.field_stats(field_id);
@@ -340,7 +346,7 @@ pub fn ff_range_fastpath<'a>(
 pub fn multi_term_union<'a>(
     seg: &'a SegmentReader,
     entries: Vec<(Vec<u8>, TermMeta)>,
-    scorer_for: impl Fn(u32, &TermMeta) -> Box<dyn Fn(u32, DocId) -> f32 + Send + 'a>,
+    scorer_for: impl Fn(u32, &TermMeta) -> crate::search::scorer::TermScorerCtx<'a>,
     field_id: u32,
 ) -> Result<Box<dyn DocIterator + Send + 'a>> {
     let mut subs: Vec<Box<dyn DocIterator + Send + 'a>> = Vec::with_capacity(entries.len());
@@ -365,7 +371,7 @@ pub fn term_range_union<'a>(
     high: Option<&[u8]>,
     include_low: bool,
     include_high: bool,
-    scorer_for: impl Fn(u32, &TermMeta) -> Box<dyn Fn(u32, DocId) -> f32 + Send + 'a>,
+    scorer_for: impl Fn(u32, &TermMeta) -> crate::search::scorer::TermScorerCtx<'a>,
 ) -> Result<Box<dyn DocIterator + Send + 'a>> {
     use fst::{IntoStreamer, Streamer};
     let prefix = field_id.to_be_bytes().to_vec();
@@ -411,7 +417,8 @@ pub struct PhraseIterator<'a> {
     followers: Vec<Box<dyn DocIterator + Send + 'a>>,
     phrase_freq: u32,
     cur: Option<DocId>,
-    scorer: Box<dyn Fn(u32, DocId) -> f32 + Send + 'a>,
+    /// M10d：去虚化 phrase 评分上下文（预计算，freq=phrase_freq 语义不变）。
+    scorer: crate::search::scorer::TermScorerCtx<'a>,
 }
 
 impl<'a> PhraseIterator<'a> {
@@ -419,7 +426,7 @@ impl<'a> PhraseIterator<'a> {
     pub fn new(
         lead: TermLeaf<'a>,
         followers: Vec<Box<dyn DocIterator + Send + 'a>>,
-        scorer: Box<dyn Fn(u32, DocId) -> f32 + Send + 'a>,
+        scorer: crate::search::scorer::TermScorerCtx<'a>,
     ) -> Self {
         PhraseIterator {
             lead,
@@ -447,13 +454,16 @@ impl<'a> PhraseIterator<'a> {
                 return None;
             }
         }
-        let lead_positions: Vec<u32> = self.lead.positions().unwrap_or(&[]).to_vec();
+        // M10：零分配——positions() 在 seek/advance 后返回的是已解码块内
+        // 切片，直接使用（此前每候选 + 每 lead 位置 × 每 follower 各做一次
+        // to_vec 堆分配；perf 实证 decode_next_block 25% + 分配内联）。
+        let lead_positions: &[u32] = self.lead.positions().unwrap_or(&[]);
         let mut matched_starts = 0u32;
-        for &p in &lead_positions {
+        for &p in lead_positions {
             let mut all = true;
             for (i, f) in self.followers.iter_mut().enumerate() {
                 let want = p + i as u32 + 1;
-                let positions = f.positions().unwrap_or(&[]).to_vec();
+                let positions = f.positions().unwrap_or(&[]);
                 if !positions.contains(&want) {
                     all = false;
                     break;
@@ -513,7 +523,7 @@ impl<'a> DocIterator for PhraseIterator<'a> {
 
     fn score(&self) -> f32 {
         match self.cur {
-            Some(doc) => (self.scorer)(self.phrase_freq, doc),
+            Some(doc) => self.scorer.score(self.phrase_freq, doc),
             None => 0.0,
         }
     }

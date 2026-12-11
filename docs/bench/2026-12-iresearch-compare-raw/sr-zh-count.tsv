@@ -1,0 +1,13 @@
+
+running 1 test
+T	zh	term_common(body:数据)	84319
+T	zh	term_rare(body:基因组)	18629
+T	zh	probe_term(全文)	18481
+T	zh	probe_term(索引)	34085
+T	zh	probe_phrase_t(全文索引全文索引)	0
+T	zh	or2(数据,系统)	97725
+T	zh	phrase(倒排结构)	18481
+test compare_bench::compare_bench ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 0.05s
+

@@ -1,0 +1,12 @@
+META	en	segs=5	docs=100000	live=100000
+Q	en	term_common(body:the)	4087.0	6808.5	4071.4	4145.5	1000
+Q	en	term_medium(body:people)	576.4	602.5	564.8	580.9	1000
+Q	en	term_rare(body:tundra)	284.8	297.8	277.9	285.2	1000
+Q	en	and(people,world)	436.9	464.5	424.3	438.6	1000
+Q	en	or4(fox,dog,river,night)	1491.7	1523.2	1475.1	1492.5	1000
+Q	en	phrase(quick brown)	649.8	673.9	639.1	651.0	1000
+Q	en	prefix(go*)	1317.7	1379.8	1308.2	1326.1	1000
+Q	en	wildcard(qu_ck)	399.3	415.4	392.8	399.8	1000
+Q	en	range(num 10k..20k)	4479.8	4789.9	4374.4	4523.9	1000
+Q	en	field_exists(num)	2533.7	2717.0	2286.1	2492.7	1000
+Q	en	term(cat:news)	600.1	610.3	595.0	599.8	1000

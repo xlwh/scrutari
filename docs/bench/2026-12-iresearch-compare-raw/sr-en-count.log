@@ -1,0 +1,2 @@
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.08s
+     Running unittests src/lib.rs (target/release/build/scrutari-bench/0e81b0412d2583a8/out/scrutari_bench-0e81b0412d2583a8)

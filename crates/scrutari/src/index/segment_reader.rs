@@ -34,8 +34,9 @@ pub struct SegmentReader {
     pos_slice: Option<FileSlice>,
     pay_slice: Option<FileSlice>,
     stored: Option<parking_lot::Mutex<StoredFieldsReader>>,
-    /// norms 切片（按 field id 下标）。
-    norms: Vec<Option<FileSlice>>,
+    /// norms 整列缓存（按 field id 下标；open 时读入，1B/doc——查询期评分
+    /// 直接下标访问，不再逐 doc read_at；M10d）。
+    norm_cache: Vec<Option<Vec<u8>>>,
     /// fastfield 数值列（按 field id 下标；D6，M5a）。
     fastfields: Vec<Option<crate::formats::fastfield::FastFieldReader>>,
     /// column_existence 位图（按 field id 下标；显式设置数值的 docs，M5b）。
@@ -89,13 +90,20 @@ impl SegmentReader {
         } else {
             None
         };
-        let mut norms = Vec::with_capacity(meta.fields.len());
+        let mut norm_cache = Vec::with_capacity(meta.fields.len());
         for f in &meta.fields {
             let path = format!("{seg}.n{}", f.id);
-            norms.push(if meta.files.contains(&path) {
+            norm_cache.push(if meta.files.contains(&path) {
                 let full = dir.open_read(Path::new(&path))?;
                 let (s, e) = crate::formats::validate_file(&full, FileKind::Norms, verify)?;
-                Some(full.slice(s, e)?)
+                let slice = full.slice(s, e)?;
+                // M10d：整列读入（1B/doc，≤ doc_count 字节），评分路径
+                // 直接下标访问（此前每 doc 一次 read_at，perf 实证评分链热点）
+                let mut cache = vec![0u8; (e - s) as usize];
+                if !cache.is_empty() {
+                    slice.read_at(0, &mut cache)?;
+                }
+                Some(cache)
             } else {
                 None
             });
@@ -159,7 +167,7 @@ impl SegmentReader {
             pos_slice,
             pay_slice,
             stored,
-            norms,
+            norm_cache,
             fastfields,
             existence,
             ticks,
@@ -312,20 +320,25 @@ impl SegmentReader {
         }
     }
 
-    /// 读取 norm（1 字节）。
+    /// 读取 norm（1 字节；M10d 起走整列缓存直接下标，open 时已读入）。
     pub fn norm(&self, field_id: u32, doc: u32) -> Result<Option<u8>> {
-        let Some(slice) = self.norms.get(field_id as usize) else {
+        let Some(cache) = self.norm_cache.get(field_id as usize) else {
             return Ok(None);
         };
-        let Some(slice) = slice else {
+        let Some(cache) = cache else {
             return Ok(None);
         };
-        if doc >= self.meta.doc_count {
+        if doc as usize >= cache.len() {
             return Ok(None);
         }
-        let mut b = [0u8; 1];
-        slice.read_at(doc as u64, &mut b)?;
-        Ok(Some(b[0]))
+        Ok(Some(cache[doc as usize]))
+    }
+
+    /// norm 列直读切片（M10d：评分上下文零开销借用；无列返回 None）。
+    pub fn norm_slice(&self, field_id: u32) -> Option<&[u8]> {
+        self.norm_cache
+            .get(field_id as usize)
+            .and_then(|c| c.as_deref())
     }
 
     /// 读取 doc 的写入 tick（M3 删除语义；无 ticks 列返回 None）。

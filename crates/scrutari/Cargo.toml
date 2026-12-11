@@ -24,6 +24,7 @@ unicode-general-category.workspace = true
 rust-stemmers.workspace = true
 jieba-rs = { workspace = true, optional = true }
 levenshtein_automata.workspace = true
+regex-automata.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

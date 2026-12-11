@@ -249,6 +249,13 @@ impl SegmentWriter {
                 postings.begin_term(has_pos, has_off);
                 for (i, &doc) in pb.docs.iter().enumerate() {
                     let freq = pb.freqs[i];
+                    // M10 block-max：该 doc 的有效长度（norm 字节，0/缺失 → 1；
+                    // 无 norms 字段恒 1）→ skip entry 存块内 min_len
+                    let len = fbuf
+                        .norms
+                        .get(doc as usize)
+                        .map(|&b| if b == 0 { 1u32 } else { b as u32 })
+                        .unwrap_or(1u32);
                     // pos_bounds[i] = doc i 的位置起始下标；结束 = 下一 doc 起始或 flat 长度
                     let pos_slice: &[u32] = if has_pos {
                         let start = pb.pos_bounds[i] as usize;
@@ -272,7 +279,7 @@ impl SegmentWriter {
                     } else {
                         &[]
                     };
-                    postings.add_doc(doc, freq, pos_slice, off_slice)?;
+                    postings.add_doc(doc, freq, len, pos_slice, off_slice)?;
                 }
                 let meta = postings.end_term(pb.docs.len() as u32, pb.freq_sum())?;
                 let block_idx = terms_writer.add_term(fid, term, &meta)?;

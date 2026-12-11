@@ -11,7 +11,6 @@ use crate::error::Result;
 use crate::index::index_reader::IndexState;
 use crate::index::segment_reader::SegmentReader;
 use crate::search::iterator::{DocIterator, TermLeaf};
-use crate::search::scorer::TermScorer;
 use crate::search::{Hit, Query, SearchOptions};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -189,7 +188,7 @@ fn wand_segment<'a>(
         let Some(meta) = seg.term_info(field_id, &t.term)? else {
             continue;
         };
-        let sc = TermScorer::new(
+        let sc = crate::search::scorer::TermScorerCtx::new(
             seg,
             field_id,
             meta.docs_count,
@@ -197,13 +196,7 @@ fn wand_segment<'a>(
             1.0,
         );
         let ub = sc.upper_bound();
-        let mut it = TermLeaf::new(
-            seg,
-            field_id,
-            meta,
-            Box::new(move |freq, doc| sc.score(seg, field_id, freq, doc)),
-            true,
-        );
+        let mut it = TermLeaf::new(seg, field_id, meta, sc, true);
         it.advance();
         if it.doc() != u32::MAX {
             es.push((it, ub));

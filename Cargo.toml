@@ -29,6 +29,7 @@ unicode-general-category = "0.6"
 rust-stemmers = "1.0"
 jieba-rs = "0.7"
 levenshtein_automata = { version = "0.2", features = ["fst_automaton"] }
+regex-automata = { version = "0.4", default-features = false, features = ["std", "dfa-build", "dfa-search", "syntax", "unicode"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

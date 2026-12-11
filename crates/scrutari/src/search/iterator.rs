@@ -258,22 +258,24 @@ pub struct TermLeaf<'a> {
     cur: Option<DocId>,
     /// 当前 doc 的 term freq。
     freq: u32,
-    /// 打分闭包（freq + doc → score）。
-    scorer: Box<dyn Fn(u32, DocId) -> f32 + Send + 'a>,
+    /// 去虚化评分上下文（M10d：freq + doc → score，公式与 TermScorer 一致）。
+    scorer: crate::search::scorer::TermScorerCtx<'a>,
     /// 跳过已删除文档。
     live_only: bool,
 }
 
 impl<'a> TermLeaf<'a> {
-    /// θ 剪枝（M7c 单 term top-k）：三态结果透传（Continue = 当前块仍可达，
-    /// 正常继续；Repositioned = 已定位待处理 doc，调用方须消费——块首命中
-    /// 不得丢失；Exhausted = 剩余不可能达标）。重定位项经 live 过滤。
-    pub fn prune_to_min_freq(
+    /// θ 块剪枝（M10 block-max score 版；原 M7c freq 阈值版弃用）：三态结果
+    /// 透传（Continue = 当前块仍可达，正常继续；Repositioned = 已定位待处理
+    /// doc，调用方须消费——块首命中不得丢失；Exhausted = 剩余全部块
+    /// ub ≤ θ）。重定位项经 live 过滤。
+    pub fn prune_to_min_score(
         &mut self,
-        min_freq: u32,
+        theta: f32,
     ) -> crate::error::Result<crate::formats::postings::SkipPrune> {
         let cur = self.cur.unwrap_or(0);
-        match self.it.skip_to_min_block_freq(cur, min_freq)? {
+        let ub_of = self.scorer.block_ub_of();
+        match self.it.skip_to_min_score(cur, theta, &ub_of)? {
             crate::formats::postings::SkipPrune::Continue => {
                 Ok(crate::formats::postings::SkipPrune::Continue)
             }
@@ -312,7 +314,7 @@ impl<'a> TermLeaf<'a> {
         reader: &'a SegmentReader,
         field_id: u32,
         meta: crate::formats::terms::TermMeta,
-        scorer: Box<dyn Fn(u32, DocId) -> f32 + Send + 'a>,
+        scorer: crate::search::scorer::TermScorerCtx<'a>,
         live_only: bool,
     ) -> Self {
         let has_pos = reader.field_meta_pos(field_id);
@@ -406,7 +408,7 @@ impl<'a> DocIterator for TermLeaf<'a> {
 
     fn score(&self) -> f32 {
         match self.cur {
-            Some(doc) => (self.scorer)(self.freq, doc),
+            Some(doc) => self.scorer.score(self.freq, doc),
             None => 0.0,
         }
     }

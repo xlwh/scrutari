@@ -48,8 +48,8 @@ let num = s.value(&hits[0], "num")?;     // fastfield 直读（FFValue::I64）
 
 | FieldType | 索引 | fastfield | stored | 典型查询 |
 |---|---|---|---|---|
-| `Text{analyzer, stored}` | 分词 term（pos+norms） | — | 可选 | Term/Phrase/Prefix/Fuzzy/Wildcard/NgramSimilarity |
-| `Keyword` | raw 单 token | — | 是 | 等值/前缀/范围（字节序） |
+| `Text{analyzer, stored}` | 分词 term（pos+norms） | — | 可选 | Term/Phrase/Prefix/Fuzzy/Wildcard/Regex/NgramSimilarity |
+| `Keyword` | raw 单 token | — | 是 | 等值/前缀/通配/正则/范围（字节序） |
 | `Number` | zvlong 保序 term | I64 | — | Range（zvlong 字节界）/等值 |
 | `Float` | zvfloat32 term | F64（承载） | — | GranularRange |
 | `Double` | zvfloat term | F64 | — | GranularRange |
@@ -83,7 +83,11 @@ use scrutari::search::Query;
 - `And / Or / Not{incl, excl} / Boost`：布尔组合。
 - `Terms{field, terms}`：多词并集；`MinMatch{subs, min_match}`。
 - `Phrase{field, terms}`：连续位置短语。
-- `Prefix / Wildcard{pattern} / Fuzzy{max_edits}`：自动机查询（FST 直查）。
+- `Prefix / Wildcard{pattern} / Fuzzy{max_edits} / Regex{pattern}`：自动机查询
+  （FST 直查）。Wildcard/Fuzzy/Regex 均为**全 term 匹配**（模式须匹配整个
+  term）；Regex 为 Rust regex 语法（regex-automata dense DFA，Unicode 语义），
+  pattern 须为合法 UTF-8，编译失败在 `prepare` 即拒绝；`*` ≡ `.*`、
+  `?` ≡ `.`（wildcard/regex 语义交叉对拍验证）。
 - `Range{low, high, include_*}`：字节序 term 范围；数值字段传 zv 编码字节
   （`encode_zvlong_be`）；**有 fastfield 的数值字段自动走 ff 快路径**
   （结果与 term 路径逐项等价，~5-25× 提速）。

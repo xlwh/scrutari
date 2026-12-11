@@ -402,6 +402,55 @@ mod tests {
         assert!(w.write_value("nope", &DocValue::Text("x".into())).is_err());
         w.batch.end_doc();
     }
+
+    /// 回归（M-compare 暴露）：含 freq=false 字段（Number/Boolean/
+    /// StoredOnly）的索引，跨实例 reopen 不得因 declare_field 比对硬编码
+    /// freq=true 而报 features mismatch。
+    #[test]
+    fn test_easy_reopen_with_value_fields() {
+        let tmp = tempfile::tempdir().unwrap();
+        {
+            let idx = EasyIndex::open(
+                Box::new(scrutari::directory::FsDirectory::new(tmp.path()).unwrap()),
+                schema(),
+                IndexOptions::default(),
+            )
+            .unwrap();
+            let mut w = idx.writer();
+            w.add_document(
+                &Document::new()
+                    .text("pk", "k1")
+                    .text("title", "hello world")
+                    .number("num", 7)
+                    .boolean("flag", true)
+                    .stored("extra", b"x"),
+            )
+            .unwrap();
+            w.commit().unwrap();
+            drop(idx);
+        }
+        // 跨实例 reopen（同 schema，含 freq=false 字段）必须成功
+        let idx = EasyIndex::open(
+            Box::new(scrutari::directory::FsDirectory::new(tmp.path()).unwrap()),
+            schema(),
+            IndexOptions::default(),
+        )
+        .unwrap();
+        let r = idx.reader().unwrap();
+        assert_eq!(r.snapshot().live_doc_count(), 1);
+        // reopen 后可继续写入
+        let mut w = idx.writer();
+        w.add_document(
+            &Document::new()
+                .text("pk", "k2")
+                .text("title", "second doc")
+                .number("num", 8),
+        )
+        .unwrap();
+        w.commit().unwrap();
+        let r = idx.reader().unwrap();
+        assert_eq!(r.snapshot().live_doc_count(), 2);
+    }
 }
 
 #[cfg(test)]

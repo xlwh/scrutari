@@ -1,6 +1,7 @@
-//! 查询自动机：通配符（NFA 位集状态机）/ 前缀 / 编辑距离（fuzzy）。
+//! 查询自动机：通配符（NFA 位集状态机）/ 前缀 / 编辑距离（fuzzy）/ 正则。
 //!
-//! 全部实现 `fst::Automaton`，直接在 term FST 上流式求交（设计决策 D15）。
+//! 全部实现 `fst::Automaton`，直接在 term FST 上流式求交（设计决策 D15）；
+//! regex 由 regex-automata dense DFA 承载（M9）。
 
 /// 通配符自动机：`*`（任意字节序列，含空）与 `?`（恰好一字节），其余字面匹配。
 ///
@@ -167,5 +168,63 @@ impl fst::Automaton for FuzzyAutomaton {
 
     fn accept(&self, state: &Self::State, byte: u8) -> Self::State {
         fst::Automaton::accept(&self.dfa, state, byte)
+    }
+}
+
+/// 正则自动机（M9）：regex-automata dense DFA 适配 `fst::Automaton`。
+///
+/// 语义：**全 term 匹配**——模式须匹配整个 term（等价首尾隐式锚定，
+/// 对齐 wildcard）。实现要点：
+/// - 起始态取 **anchored** start（模式必须从 term 首字节起匹配；
+///   anchored 起始态在构造期解析一次，fst 的 `start()` 直接返回）；
+/// - fst 仅在完整 key 末尾调 `is_match`，此时补一次 EOI 转移再判
+///   match（dense DFA 匹配延迟一字节；同时使 `$` 尾锚语义正确）；
+/// - quit 态（如 Unicode `\b` 词边界启发）与 dead 态同视为"不可继续"
+///   剪枝——含 `\b` 的模式在 FST 流式遍历下可能漏配，建议避免。
+pub struct RegexAutomaton {
+    regex: regex_automata::dfa::regex::Regex,
+    /// anchored（term 首字节起匹配）起始态（构造期解析一次）。
+    start: regex_automata::util::primitives::StateID,
+}
+
+impl RegexAutomaton {
+    /// 编译 pattern 并解析 anchored 起始态；编译/起始态失败返回 Err。
+    pub fn new(pattern: &str) -> Result<Self, String> {
+        use regex_automata::dfa::Automaton as _;
+        let regex =
+            regex_automata::dfa::regex::Regex::new(pattern).map_err(|e| format!("regex: {e}"))?;
+        let cfg =
+            regex_automata::util::start::Config::new().anchored(regex_automata::Anchored::Yes);
+        let start = regex
+            .forward()
+            .start_state(&cfg)
+            .map_err(|e| format!("regex start state: {e}"))?;
+        Ok(RegexAutomaton { regex, start })
+    }
+}
+
+impl fst::Automaton for RegexAutomaton {
+    type State = regex_automata::util::primitives::StateID;
+
+    fn start(&self) -> Self::State {
+        self.start
+    }
+
+    fn is_match(&self, state: &Self::State) -> bool {
+        use regex_automata::dfa::Automaton as _;
+        let dfa = self.regex.forward();
+        let eoi = dfa.next_eoi_state(*state);
+        dfa.is_match_state(eoi)
+    }
+
+    fn can_match(&self, state: &Self::State) -> bool {
+        use regex_automata::dfa::Automaton as _;
+        let dfa = self.regex.forward();
+        !dfa.is_dead_state(*state) && !dfa.is_quit_state(*state)
+    }
+
+    fn accept(&self, state: &Self::State, byte: u8) -> Self::State {
+        use regex_automata::dfa::Automaton as _;
+        self.regex.forward().next_state(*state, byte)
     }
 }

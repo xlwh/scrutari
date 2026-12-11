@@ -132,6 +132,16 @@
 - [x] **M8d**：最终审查（2026-12-10）：全量 `cargo test --workspace --all-features` = **150 passed / 0 failed**；chinese feature（easy 4+4 + e2e 2）绿；clippy -D warnings = 0；fmt OK；examples 编译 0 警告；`cargo doc`（scrutari + scrutari-easy）0 warning；bench smoke 绿（M7a harness 常态化）；memodb M0–M8 全部沉淀完成
 - [x] **M8 里程碑验收**：全部交付物落盘（guide/README/examples×4/CHANGELOG）+ 最终审查证据齐全
 
+### M9 regex term 匹配查询（v0.1.x，M4b 同规格）
+- [x] **M9a**：`Query::Regex { field, pattern }`：pattern 为 Rust regex 语法（`regex-automata` dense DFA 编译，Unicode 语义）；**全 term 匹配语义**（对齐 wildcard——模式须匹配整个 term，等价首尾隐式锚定）；automaton 适配 `fst::Automaton`（DFA next_state 直通， tantivy DfaRegex 同型），走 `seg.terms_matching` FST 流式求交 + `multi_term_union`（与 wildcard/fuzzy 同路径，继承 freq 打分）
+- [x] **M9a**：prepare 校验（field/pattern 非空 + pattern 必须可编译为 DFA，编译失败/超限报 InvalidArgument）
+- [x] **M9b 验收**：golden vs brute-force 对拍（alternation / char class / `.` / 无匹配 / 全匹配 `.*` / 嵌套在 And/Not 中）+ prepare 校验拒绝用例 + 与 wildcard 语义交叉验证（`f*x` ≡ `regex "f.*x"`）+ 全量回归三件套（cargo test --workspace --all-features / clippy -D warnings / fmt）
+- [x] **M9c 文档回写**：设计文档 D15 与 §6 query DSL 清单补 regex；guide.md 查询表补 Regex；CHANGELOG 增补条目
+- **M9 验收证据（2026-12-10）**：
+  - search_regex 5/5（17 组 pattern golden vs brute-force 全一致——参照实现须以 `^(?:pat)$` 包裹同语义，否则 "foxy" 含 "fox" 被非锚定 is_match 误命中；wildcard 交叉对拍 `f*x`≡`f.*x`、`qu?ck`≡`qu.ck`；And/Not 嵌套；prepare 拒绝 5 例（空/非法语法/非 UTF-8/lookaround）；打分非零）
+  - 全量 `cargo test --workspace --all-features` = **155 passed / 0 failed**（原 150 + search_regex 5）；clippy -D warnings = 0；fmt 通过
+  - 关键实现细节：anchored 起始态经 `start::Config::new().anchored(Anchored::Yes)` 构造期解析（fst `start()` 直接返回，规避非锚定起始态在 fst 逐字节遍历下的"中途起匹配"误配）；`is_match` = key 末态补 `next_eoi_state` 后判 `is_match_state`（dense DFA 匹配延迟一字节 + `$` 尾锚正确）；quit 态（Unicode `\b` 启发）与 dead 态同视为不可继续剪枝（`\b` 模式可能漏配，已文档化）；PreparedQuery 段无关克隆不缓存 DFA（多段每段重编译，仅耗 CPU，M9 限制）
+
 ## 测试与证据纪律
 
 - 每里程碑验收命令与输出追加到本文件对应节（"验收证据"小节）。

@@ -1,7 +1,55 @@
 # Changelog
 
 Scrutari：Rust 全文索引库（对标 iresearch）。格式遵循 Keep a Changelog 风格；
-里程碑（M0–M8）为变更单元，每项附验收证据（详见 docs/plans/ 与 docs/bench/）。
+里程碑（M0–M10）为变更单元，每项附验收证据（详见 docs/plans/ 与 docs/bench/）。
+
+## [Unreleased] — M10 查询性能（iresearch 同机对比驱动）
+
+**⚠ 索引格式变更（旧索引不兼容，需重建）**：postings skip 条目 32B → 36B，
+新增块内最小有效 doc 长度（min_len）——block-max score 剪枝的数据基础。
+
+- **block-max score skip**（对齐 iresearch D9 设计）：skip 条目携带
+  (max_freq, min_len)；查询期块分数上界 `ub = boost·idf·core(max_freq,
+  min_len)`（core 对 freq 单调增、对 len 单调减 → 可证严格上界），
+  `ub ≤ θ` 整块跳过（θ 平局 doc 因 tie-break 不可能进堆）；
+  `min_freq_for_theta` 数学逆推整体删除。**修复期间发现的 θ 剪枝 strict
+  过剪缺陷**（x 非整数时 freq==ceil(x) 的 doc 分数严格 > θ 却被错跳——
+  多块路径未被单块 golden 覆盖；真实索引探针发现，已转常驻回归测试）。
+- **零拷贝 ByteWindow**：Mmap/Memory 后端 ensure 退化为边界检查、view
+  直读映射内存（消除 256KB 窗口重载 memset+memcpy）。
+- **postings 解码零分配**：块解码缓冲跨块复用（scratch/take+swap）；
+  seek 块内快路径（落已解码块直接扫描）；scan_block 二分。
+- **评分去虚化**：`TermScorerCtx`（norm 整列缓存直读）替代
+  `Box<dyn Fn>` 闭包全路径；修复 phrase 评分每 doc 重建 TermScorer。
+- **通用 search() 有界 TopK**（per-segment TopK + 全局同规则 tie-break，
+  与全排序结果逐项一致）；norm 整列缓存（open 时读入）。
+- **ff range 快路径 idf_map 键 u64 化**（per-doc Vec 分配 + memcmp 消除）。
+- **declare_field reopen 修复**：freq 不持久化 → reopen 比对以请求侧为准
+  （此前含 freq=false 字段的索引跨进程 reopen 必然 features mismatch）。
+- 验收（docs/bench/2026-12-iresearch-compare.md M10 优化历程 + 原始归档）：
+  同机 vs iresearch 100k 三数据集——**21 个查询 case 中 11 个反超**
+  （term 家族 1.07-3.39×、恒定分数 term 36-62×、phrase 1.07×、
+  field_exists 1.5×、ff+布尔 4.0×），剩余差距收敛至 1.03-3.9×；count
+  24/24 对拍保持一致；`cargo test --workspace --all-features` 158 passed；
+  golden/探针全绿。
+
+## [Unreleased] — M9 regex term 匹配查询
+
+- **`Query::Regex{field, pattern}`**：Rust regex 语法（regex-automata 0.4 dense
+  DFA，Unicode 语义），**全 term 匹配**（模式须匹配整个 term，对齐 wildcard）；
+  anchored 起始态（构造期解析一次）+ key 末态补 EOI 转移判定（dense DFA 匹配
+  延迟一字节，同时使 `$` 尾锚语义正确）；适配 `fst::Automaton`，与 wildcard/
+  fuzzy 同路径（`terms_matching` FST 流式求交 + `multi_term_union`，继承
+  freq 打分）。
+- `prepare` fail-fast：pattern 须为合法 UTF-8 且可编译为 DFA（非法语法/
+  lookaround/DFA 超限即拒绝）。
+- 已知限制：含 Unicode `\b` 的模式在 quit 态下按不可继续剪枝（可能漏配，
+  建议避免）；PreparedQuery 段无关克隆不缓存 DFA（多段场景每段重复编译，
+  仅耗 CPU）。
+- 验收：golden 5/5（17 组 pattern 对 brute-force 全 term 匹配参照全一致 +
+  wildcard 交叉对拍 `f*x`≡`f.*x`、`qu?ck`≡`qu.ck` + And/Not 嵌套 + 校验拒绝
+  5 例 + 打分非零）；全量 `cargo test --workspace --all-features` =
+  155 passed / 0 failed；clippy -D warnings = 0；fmt 通过。
 
 ## [0.8.0] — 2026-12-10 · M0–M8 全里程碑
 

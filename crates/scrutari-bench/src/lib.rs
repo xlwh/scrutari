@@ -6,7 +6,11 @@
 //! 结论写入 docs/bench/*.md。
 
 #[cfg(test)]
-mod corpus;
+mod compare_bench;
+/// 语料生成器与 JSONL 装载（非 test 模块：dump 工具与 bench 共用）。
+pub mod corpus;
+#[cfg(test)]
+mod dump_corpus;
 #[cfg(test)]
 mod e2e_bench;
 #[cfg(test)]

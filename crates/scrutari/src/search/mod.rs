@@ -13,7 +13,6 @@ use crate::index::index_reader::IndexState;
 use crate::index::segment_reader::SegmentReader;
 use iterator::{Conjunction, Disjunction, DocId, DocIterator, Exclusion, TermLeaf};
 pub use scorer::ScorerKind;
-use scorer::TermScorer;
 
 /// 单条命中。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -59,6 +58,9 @@ pub enum Query {
         term: Vec<u8>,
         max_edits: u8,
     },
+    /// 正则（Rust regex 语法；**全 term 匹配**——模式须匹配整个 term，
+    /// 对齐 wildcard 语义；M9）。
+    Regex { field: String, pattern: Vec<u8> },
     /// term 字节序范围。
     Range {
         field: String,
@@ -199,6 +201,19 @@ pub fn prepare(query: &Query) -> Result<PreparedQuery> {
                 ));
             }
         }
+        Query::Regex { field, pattern } => {
+            if field.is_empty() || pattern.is_empty() {
+                return Err(ScrutariError::InvalidArgument(
+                    "regex requires field/pattern".into(),
+                ));
+            }
+            let pat = std::str::from_utf8(pattern).map_err(|_| {
+                ScrutariError::InvalidArgument("regex pattern must be valid UTF-8".into())
+            })?;
+            // fail-fast：编译期拒绝非法/超限模式（执行期各段重复编译仅耗 CPU）
+            crate::search::automaton::RegexAutomaton::new(pat)
+                .map_err(ScrutariError::InvalidArgument)?;
+        }
         Query::Range { field, .. } | Query::GranularRange { field, .. } => {
             if field.is_empty() {
                 return Err(ScrutariError::InvalidArgument(
@@ -289,28 +304,61 @@ pub fn search(
             return search_term_topk(state, field, term, *boost, opts);
         }
     }
-    let mut hits: Vec<Hit> = Vec::new();
+    // M10e：有界 TopK（perf 实证 prefix 26672 Hits 全排序为该 case 第一热点；
+    // 通用路径此前收集全部命中再 sort+truncate，O(N log N)）。
+    // 与 M7c 单 term 路径同构：per-segment TopK（平局保留 doc 小者）+
+    // 全局同规则 (score desc, seg asc, doc asc) tie-break——与全排序
+    // +truncate 的结果集与顺序完全一致（total order，k×nseg 小量合并）。
+    // top_k=MAX（count 全量收集）保持原路径。
+    if opts.top_k == usize::MAX {
+        // 全量收集（count 语义）；契约：仍按分数降序返回（M7c topk 等价
+        // golden 依赖 full 参照 = score 排序序列）
+        let mut hits: Vec<Hit> = Vec::new();
+        for (seg_idx, seg) in state.segments().iter().enumerate() {
+            let mut it = execute_segment(seg, &prepared.query, opts.scorer)?;
+            while let Some(_doc) = it.advance() {
+                let score = it.score();
+                hits.push(Hit {
+                    segment: seg_idx,
+                    doc: it.doc(),
+                    score,
+                });
+            }
+        }
+        hits.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.segment.cmp(&b.segment))
+                .then(a.doc.cmp(&b.doc))
+        });
+        return Ok(hits);
+    }
+    let mut merged: Vec<Hit> = Vec::new();
     for (seg_idx, seg) in state.segments().iter().enumerate() {
         let mut it = execute_segment(seg, &prepared.query, opts.scorer)?;
+        let mut topk = wand::TopK::new(opts.top_k);
         while let Some(_doc) = it.advance() {
             let score = it.score();
-            hits.push(Hit {
+            topk.push(score, it.doc());
+        }
+        for (s, d) in topk.into_vec() {
+            merged.push(Hit {
                 segment: seg_idx,
-                doc: it.doc(),
-                score,
+                doc: d,
+                score: s,
             });
         }
     }
-    // Top-K：score 降序，并列按 (segment, doc) 升序
-    hits.sort_by(|a, b| {
+    merged.sort_by(|a, b| {
         b.score
             .partial_cmp(&a.score)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then(a.segment.cmp(&b.segment))
             .then(a.doc.cmp(&b.doc))
     });
-    hits.truncate(opts.top_k);
-    Ok(hits)
+    merged.truncate(opts.top_k);
+    Ok(merged)
 }
 
 /// 单 term top-k 专用路径（M7c）：per-segment TopK + skip 块 max_freq θ 剪枝。
@@ -332,14 +380,14 @@ fn search_term_topk(
         let Some(meta) = seg.term_info(fid, term)? else {
             continue;
         };
-        let sc = TermScorer::new(seg, fid, meta.docs_count, opts.scorer, boost);
-        let mut leaf = TermLeaf::new(
+        let sc = crate::search::scorer::TermScorerCtx::new(
             seg,
             fid,
-            meta,
-            Box::new(move |freq, doc| sc.score(seg, fid, freq, doc)),
-            true,
+            meta.docs_count,
+            opts.scorer,
+            boost,
         );
+        let mut leaf = TermLeaf::new(seg, fid, meta, sc, true);
         let mut local = wand::TopK::new(opts.top_k);
         // pending：剪枝重定位后待处理的 doc（块首命中不得丢失）
         let mut pending: Option<u32> = None;
@@ -357,15 +405,18 @@ fn search_term_topk(
             if theta <= 0.0 {
                 continue; // 堆未满
             }
-            match min_freq_for_theta(theta, opts.scorer, seg, fid, meta.docs_count, boost) {
-                Some(min_freq) => match leaf.prune_to_min_freq(min_freq)? {
-                    crate::formats::postings::SkipPrune::Continue => {}
-                    crate::formats::postings::SkipPrune::Repositioned(d, _) => pending = Some(d),
-                    crate::formats::postings::SkipPrune::Exhausted => {
-                        break; // 本段剩余块的 max_freq 全部不达标
-                    }
-                },
-                None => break, // 分数上界 ≤ θ → 本段剩余不可能进 top-k
+            // M10 block-max：skip 条目携带 (max_freq, min_len)，块分数上界
+            // ub = boost·idf·core(max_freq, min_len)——core 对 freq 单调增、
+            // 对 len 单调减 → ub ≥ 块内任何 doc 实际分数。ub ≤ θ 的整块
+            // 不可能进堆（score == θ 的平局 doc 因 doc 升序 tie-break——
+            // 剩余 doc 恒大于已入堆 doc——同样不可能）。可证正确且无需
+            // 任何 x/ceil/floor 数学逆推（原 M7c min_freq_for_theta 弃用）。
+            match leaf.prune_to_min_score(theta)? {
+                crate::formats::postings::SkipPrune::Continue => {}
+                crate::formats::postings::SkipPrune::Repositioned(d, _) => pending = Some(d),
+                crate::formats::postings::SkipPrune::Exhausted => {
+                    break; // 本段剩余全部块 ub ≤ θ
+                }
             }
         }
         for (s, d) in local.into_vec() {
@@ -387,51 +438,6 @@ fn search_term_topk(
     Ok(hits)
 }
 
-/// θ → 进入 top-k 所需的最小 freq（块 max_freq 剪枝判据）。
-///
-/// 分数上界按 len=1（最小 norm → 最大分数）保守放缩：块内任何 doc 的
-/// 分数 ≤ score(max_freq, len=1)。None = 无 freq 可达 θ（idf 上界 ≤ θ）。
-fn min_freq_for_theta(
-    theta: f32,
-    kind: ScorerKind,
-    seg: &SegmentReader,
-    fid: u32,
-    docs_count: u32,
-    boost: f32,
-) -> Option<u32> {
-    use crate::search::scorer::{BM25_B, BM25_K1};
-    let (docs_with_field, total_term_freq) = seg.field_stats(fid);
-    let n = docs_count as f32;
-    let nf = docs_with_field.max(1) as f32;
-    let idf = (1.0 + (nf - n + 0.5) / (n + 0.5)).ln();
-    match kind {
-        ScorerKind::None => None,
-        ScorerKind::Bm25 => {
-            let avg = if docs_with_field > 0 {
-                total_term_freq as f32 / docs_with_field as f32
-            } else {
-                1.0
-            };
-            let avg_inv = 1.0 / avg.max(1.0);
-            let nt_min = 1.0 - BM25_B + BM25_B * 1.0 * avg_inv;
-            let denom = boost * idf * (BM25_K1 + 1.0) - theta;
-            if denom <= 0.0 {
-                return None;
-            }
-            let f = (theta * BM25_K1 * nt_min) / denom;
-            Some((f.ceil() as u32).max(1))
-        }
-        ScorerKind::TfIdf => {
-            let denom = boost * idf;
-            if denom <= 0.0 {
-                return None;
-            }
-            let f = (theta / denom).powi(2);
-            Some((f.ceil() as u32).max(1))
-        }
-    }
-}
-
 /// 在单段上执行查询 → doc 迭代器（含打分）。
 pub fn execute_segment<'a>(
     seg: &'a SegmentReader,
@@ -446,14 +452,14 @@ pub fn execute_segment<'a>(
             let Some(meta) = seg.term_info(fid, term)? else {
                 return Ok(Box::new(iterator::EmptyIterator::new()));
             };
-            let sc = TermScorer::new(seg, fid, meta.docs_count, scorer_kind, *boost);
-            let leaf = TermLeaf::new(
+            let sc = crate::search::scorer::TermScorerCtx::new(
                 seg,
                 fid,
-                meta,
-                Box::new(move |freq, doc| sc.score(seg, fid, freq, doc)),
-                true,
+                meta.docs_count,
+                scorer_kind,
+                *boost,
             );
+            let leaf = TermLeaf::new(seg, fid, meta, sc, true);
             Ok(Box::new(leaf))
         }
         Query::All => Ok(Box::new(iterator::AllIterator::new(seg, 0.0))),
@@ -655,6 +661,23 @@ pub fn execute_segment<'a>(
             let scorer_for = make_scorer_for(seg, fid, scorer_kind);
             multi::multi_term_union(seg, metas, scorer_for, fid)
         }
+        Query::Regex { field, pattern } => {
+            let Some(fid) = seg.meta().field_by_name(field).map(|f| f.id) else {
+                return Ok(Box::new(iterator::EmptyIterator::new()));
+            };
+            // prepare 已校验 UTF-8 与可编译；此处再编译一次（PreparedQuery
+            // 为段无关克隆，不缓存 DFA——多段场景重复编译仅耗 CPU，M9 限制）
+            let pat = std::str::from_utf8(pattern).map_err(|_| {
+                ScrutariError::InvalidArgument("regex pattern must be valid UTF-8".into())
+            })?;
+            let aut =
+                automaton::RegexAutomaton::new(pat).map_err(ScrutariError::InvalidArgument)?;
+            let entries = seg.terms_matching(fid, &aut)?;
+            let metas: Vec<(Vec<u8>, TermMeta)> =
+                entries.into_iter().map(|e| (e.term, e.meta)).collect();
+            let scorer_for = make_scorer_for(seg, fid, scorer_kind);
+            multi::multi_term_union(seg, metas, scorer_for, fid)
+        }
         Query::Range {
             field,
             low,
@@ -765,44 +788,33 @@ pub fn execute_segment<'a>(
                     true,
                 )));
             }
+            // M10d：phrase 评分上下文预计算（此前每 doc 重建 TermScorer：
+            // field_stats + ln()；语义 = docs_with_term 取 docs_with_field）
+            let (docs_with_field, _) = seg.field_stats(fid);
+            let phrase_sc = crate::search::scorer::TermScorerCtx::new(
+                seg,
+                fid,
+                docs_with_field,
+                scorer_kind,
+                1.0,
+            );
             Ok(Box::new(multi::PhraseIterator::new(
-                lead,
-                followers,
-                Box::new(move |freq, doc| phrase_score(seg, fid, freq, doc, scorer_kind)),
+                lead, followers, phrase_sc,
             )))
         }
     }
 }
 
-/// term 打分闭包类型（freq + doc → score）。
-pub type ScoreFn<'a> = Box<dyn Fn(u32, DocId) -> f32 + Send + 'a>;
-
-/// term meta → 打分闭包工厂。
-pub type ScorerFactory<'a> = Box<dyn Fn(u32, &TermMeta) -> ScoreFn<'a> + 'a>;
-
-/// 为段+字段构造「term meta → 打分闭包」工厂（闭包借用 seg，生命周期随查询调用）。
+/// 为段+字段构造「term meta → 去虚化评分上下文」工厂（借用 seg，生命周期
+/// 随查询调用；M10d：原 Box<dyn Fn> 双层闭包工厂已去虚化）。
 fn make_scorer_for<'a>(
     seg: &'a SegmentReader,
     field_id: u32,
     kind: ScorerKind,
-) -> ScorerFactory<'a> {
-    Box::new(move |_fid: u32, meta: &TermMeta| {
-        let sc = TermScorer::new(seg, field_id, meta.docs_count, kind, 1.0);
-        Box::new(move |freq, doc| sc.score(seg, field_id, freq, doc)) as ScoreFn<'a>
-    })
-}
-
-/// phrase 打分：phrase_freq 作为合成 tf 走 BM25/TFIDF（stats 以 lead 词近似，M4c 精确化）。
-fn phrase_score(
-    seg: &SegmentReader,
-    field_id: u32,
-    phrase_freq: u32,
-    doc: u32,
-    kind: ScorerKind,
-) -> f32 {
-    let (docs_with_field, _) = seg.field_stats(field_id);
-    let sc = TermScorer::new(seg, field_id, docs_with_field, kind, 1.0);
-    sc.score(seg, field_id, phrase_freq.max(1), doc)
+) -> impl Fn(u32, &TermMeta) -> crate::search::scorer::TermScorerCtx<'a> + 'a {
+    move |_fid: u32, meta: &TermMeta| {
+        crate::search::scorer::TermScorerCtx::new(seg, field_id, meta.docs_count, kind, 1.0)
+    }
 }
 
 /// boost 包装迭代器。

@@ -822,6 +822,7 @@ dependencies = [
  "parking_lot",
  "proptest",
  "rand 0.8.8",
+ "regex-automata",
  "roaring",
  "rust-stemmers",
  "serde",

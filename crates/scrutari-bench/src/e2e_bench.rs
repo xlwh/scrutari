@@ -3,7 +3,7 @@
 //! 运行（release，规避沙箱 SIGKILL）：
 //! `cargo test --release -p scrutari-bench --all-features -- --ignored --nocapture`
 
-use crate::corpus::{gen_en_docs, gen_num_docs, Rng};
+use crate::corpus::{load_or_gen_en, load_or_gen_num, Rng};
 use crate::metrics::{dir_bytes, measure_iters, ALLOC};
 use scrutari::common::zv::encode_zvlong_be;
 use scrutari::index::IndexOptions;
@@ -109,7 +109,7 @@ fn report_query(name: &str, s: &scrutari_easy::EasyReader, q: &Query, wand: bool
 #[ignore = "release bench: cargo test --release -p scrutari-bench -- --ignored --nocapture"]
 fn bench_en_100k() {
     let tmp = tempfile::tempdir().expect("tmpdir");
-    let docs = gen_en_docs(N, 20261210);
+    let docs = load_or_gen_en(N, 20261210);
 
     let (index, secs, bytes, peak) = build_index(tmp.path(), en_schema(), N, |i| {
         let d = &docs[i];
@@ -200,11 +200,11 @@ fn bench_en_100k() {
 #[test]
 #[ignore = "release bench: cargo test --release -p scrutari-bench --features chinese -- --ignored --nocapture"]
 fn bench_zh_100k() {
-    use crate::corpus::gen_zh_docs;
+    use crate::corpus::load_or_gen_zh;
     use scrutari_easy::AnalyzerKind;
 
     let tmp = tempfile::tempdir().expect("tmpdir");
-    let docs = gen_zh_docs(N, 20261211);
+    let docs = load_or_gen_zh(N, 20261211);
     let schema = SchemaBuilder::new()
         .keyword("pk")
         .unwrap()
@@ -278,7 +278,7 @@ fn bench_zh_100k() {
 #[ignore = "release bench"]
 fn bench_numeric_100k() {
     let tmp = tempfile::tempdir().expect("tmpdir");
-    let docs = gen_num_docs(N, 20261212);
+    let docs = load_or_gen_num(N, 20261212);
     let (index, secs, bytes, peak) = build_index(tmp.path(), num_schema(), N, |i| {
         let d = &docs[i];
         Document::new()
@@ -360,7 +360,7 @@ fn bench_numeric_100k() {
 #[test]
 fn smoke_bench_harness() {
     let tmp = tempfile::tempdir().expect("tmpdir");
-    let docs = gen_en_docs(500, 7);
+    let docs = load_or_gen_en(500, 7);
     let (index, secs, bytes, _peak) = build_index(tmp.path(), en_schema(), 500, |i| {
         let d = &docs[i];
         Document::new()

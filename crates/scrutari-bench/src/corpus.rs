@@ -14,6 +14,8 @@ impl Rng {
     }
 
     /// 下一个 64 位随机数。
+    // Rng 非迭代器，沿用 xorshift 惯例命名（M-compare 起暴露为非 test 模块）
+    #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> u64 {
         let mut x = self.0;
         x ^= x >> 12;
@@ -410,6 +412,203 @@ pub fn gen_num_docs(n: usize, seed: u64) -> Vec<NumDoc> {
     out
 }
 
+// ===== JSONL 导出/装载（M-compare：两引擎同语料事实源）=====
+//
+// 语料字符串（EN 小写词、ZH 句池、固定 cat）不含 `"`/`\`，仍做最小转义；
+// 字段定序输出，读取按 `"key":` 子串定位（不依赖 serde）。
+
+fn json_escape(s: &str, out: &mut String) {
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            _ => out.push(c),
+        }
+    }
+}
+
+fn json_field<'a>(line: &'a str, key: &str) -> &'a str {
+    let pat = format!("\"{key}\":");
+    let i = line
+        .find(&pat)
+        .unwrap_or_else(|| panic!("jsonl 缺字段 {key}"))
+        + pat.len();
+    let rest = &line[i..];
+    if let Some(s) = rest.strip_prefix('"') {
+        let end = s.find('"').expect("字符串未闭合");
+        &s[..end]
+    } else {
+        let end = rest.find([',', '}']).expect("数值/布尔字段未闭合");
+        rest[..end].trim()
+    }
+}
+
+/// 导出 EN 语料为 JSONL（覆盖写）。
+pub fn dump_en_jsonl(docs: &[EnDoc], path: &std::path::Path) -> std::io::Result<()> {
+    use std::io::Write;
+    let f = std::fs::File::create(path)?;
+    let mut w = std::io::BufWriter::new(f);
+    let mut buf = String::with_capacity(512);
+    for d in docs {
+        buf.clear();
+        buf.push_str("{\"pk\":\"");
+        json_escape(&d.pk, &mut buf);
+        buf.push_str("\",\"title\":\"");
+        json_escape(&d.title, &mut buf);
+        buf.push_str("\",\"body\":\"");
+        json_escape(&d.body, &mut buf);
+        buf.push_str(&format!(
+            "\",\"num\":{},\"price\":{},\"flag\":{},\"cat\":\"{}\"}}\n",
+            d.num, d.price, d.flag, d.cat
+        ));
+        w.write_all(buf.as_bytes())?;
+    }
+    w.flush()
+}
+
+/// 导出 ZH 语料为 JSONL（覆盖写）。
+pub fn dump_zh_jsonl(docs: &[ZhDoc], path: &std::path::Path) -> std::io::Result<()> {
+    use std::io::Write;
+    let f = std::fs::File::create(path)?;
+    let mut w = std::io::BufWriter::new(f);
+    let mut buf = String::with_capacity(512);
+    for d in docs {
+        buf.clear();
+        buf.push_str("{\"pk\":\"");
+        json_escape(&d.pk, &mut buf);
+        buf.push_str("\",\"title\":\"");
+        json_escape(&d.title, &mut buf);
+        buf.push_str("\",\"body\":\"");
+        json_escape(&d.body, &mut buf);
+        buf.push_str(&format!("\",\"num\":{},\"cat\":\"{}\"}}\n", d.num, d.cat));
+        w.write_all(buf.as_bytes())?;
+    }
+    w.flush()
+}
+
+/// 导出数值语料为 JSONL（覆盖写）。
+pub fn dump_num_jsonl(docs: &[NumDoc], path: &std::path::Path) -> std::io::Result<()> {
+    use std::io::Write;
+    let f = std::fs::File::create(path)?;
+    let mut w = std::io::BufWriter::new(f);
+    let mut buf = String::with_capacity(160);
+    for d in docs {
+        buf.clear();
+        buf.push_str("{\"pk\":\"");
+        json_escape(&d.pk, &mut buf);
+        buf.push_str(&format!(
+            "\",\"val\":{},\"price\":{},\"flag\":{},\"cat\":\"{}\"}}\n",
+            d.val_u32, d.price, d.flag, d.cat
+        ));
+        w.write_all(buf.as_bytes())?;
+    }
+    w.flush()
+}
+
+fn read_lines(path: &std::path::Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .unwrap_or_else(|e| panic!("读 JSONL 失败 {}: {e}", path.display()))
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(String::from)
+        .collect()
+}
+
+fn corpus_dir() -> Option<std::path::PathBuf> {
+    std::env::var("CORPUS_DIR")
+        .ok()
+        .map(std::path::PathBuf::from)
+}
+
+/// 单行 EN JSONL → EnDoc（compare_bench 与 load_or_gen 共用）。
+pub fn parse_en_line(l: &str) -> EnDoc {
+    EnDoc {
+        pk: json_field(l, "pk").to_string(),
+        title: json_field(l, "title").to_string(),
+        body: json_field(l, "body").to_string(),
+        num: json_field(l, "num").parse().expect("num i64"),
+        price: json_field(l, "price").parse().expect("price f64"),
+        flag: json_field(l, "flag") == "true",
+        cat: Box::leak(json_field(l, "cat").to_string().into_boxed_str()),
+    }
+}
+
+/// 单行 ZH JSONL → ZhDoc。
+pub fn parse_zh_line(l: &str) -> ZhDoc {
+    ZhDoc {
+        pk: json_field(l, "pk").to_string(),
+        title: json_field(l, "title").to_string(),
+        body: json_field(l, "body").to_string(),
+        num: json_field(l, "num").parse().expect("num i64"),
+        cat: Box::leak(json_field(l, "cat").to_string().into_boxed_str()),
+    }
+}
+
+/// 单行 NUM JSONL → NumDoc。
+pub fn parse_num_line(l: &str) -> NumDoc {
+    NumDoc {
+        pk: json_field(l, "pk").to_string(),
+        val_u32: json_field(l, "val").parse().expect("val u64"),
+        price: json_field(l, "price").parse().expect("price f64"),
+        flag: json_field(l, "flag") == "true",
+        cat: Box::leak(json_field(l, "cat").to_string().into_boxed_str()),
+    }
+}
+
+/// 装载 EN JSONL（不校验行数——compare_bench smoke 用子集）。
+pub fn load_en_jsonl(path: &std::path::Path) -> Vec<EnDoc> {
+    read_lines(path)
+        .into_iter()
+        .map(|l| parse_en_line(&l))
+        .collect()
+}
+
+/// 装载 ZH JSONL。
+pub fn load_zh_jsonl(path: &std::path::Path) -> Vec<ZhDoc> {
+    read_lines(path)
+        .into_iter()
+        .map(|l| parse_zh_line(&l))
+        .collect()
+}
+
+/// 装载 NUM JSONL。
+pub fn load_num_jsonl(path: &std::path::Path) -> Vec<NumDoc> {
+    read_lines(path)
+        .into_iter()
+        .map(|l| parse_num_line(&l))
+        .collect()
+}
+
+/// CORPUS_DIR/en.jsonl 存在则装载（两引擎同语料），否则按 seed 生成。
+pub fn load_or_gen_en(n: usize, seed: u64) -> Vec<EnDoc> {
+    if let Some(dir) = corpus_dir() {
+        let docs: Vec<EnDoc> = load_en_jsonl(&dir.join("en.jsonl"));
+        assert_eq!(docs.len(), n, "en.jsonl 行数须与基准规模一致");
+        return docs;
+    }
+    gen_en_docs(n, seed)
+}
+
+/// CORPUS_DIR/zh.jsonl 存在则装载，否则按 seed 生成。
+pub fn load_or_gen_zh(n: usize, seed: u64) -> Vec<ZhDoc> {
+    if let Some(dir) = corpus_dir() {
+        let docs: Vec<ZhDoc> = load_zh_jsonl(&dir.join("zh.jsonl"));
+        assert_eq!(docs.len(), n, "zh.jsonl 行数须与基准规模一致");
+        return docs;
+    }
+    gen_zh_docs(n, seed)
+}
+
+/// CORPUS_DIR/num.jsonl 存在则装载，否则按 seed 生成。
+pub fn load_or_gen_num(n: usize, seed: u64) -> Vec<NumDoc> {
+    if let Some(dir) = corpus_dir() {
+        let docs: Vec<NumDoc> = load_num_jsonl(&dir.join("num.jsonl"));
+        assert_eq!(docs.len(), n, "num.jsonl 行数须与基准规模一致");
+        return docs;
+    }
+    gen_num_docs(n, seed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -438,5 +637,53 @@ mod tests {
             }
         }
         assert!(common > 40, "Zipf 前排词应高频命中（got {common}/200）");
+    }
+
+    #[test]
+    fn test_jsonl_roundtrip() {
+        let tmp = tempfile::tempdir().unwrap();
+        // EN
+        let docs = gen_en_docs(50, 7);
+        let p = tmp.path().join("en.jsonl");
+        dump_en_jsonl(&docs, &p).unwrap();
+        let back: Vec<EnDoc> = read_lines(&p)
+            .into_iter()
+            .map(|l| EnDoc {
+                pk: json_field(&l, "pk").to_string(),
+                title: json_field(&l, "title").to_string(),
+                body: json_field(&l, "body").to_string(),
+                num: json_field(&l, "num").parse().unwrap(),
+                price: json_field(&l, "price").parse().unwrap(),
+                flag: json_field(&l, "flag") == "true",
+                cat: Box::leak(json_field(&l, "cat").to_string().into_boxed_str()),
+            })
+            .collect();
+        assert_eq!(back.len(), 50);
+        for (a, b) in docs.iter().zip(back.iter()) {
+            assert_eq!(a.pk, b.pk);
+            assert_eq!(a.title, b.title);
+            assert_eq!(a.body, b.body);
+            assert_eq!(a.num, b.num);
+            assert_eq!(a.price, b.price);
+            assert_eq!(a.flag, b.flag);
+            assert_eq!(a.cat, b.cat);
+        }
+        // ZH
+        let zh = gen_zh_docs(30, 9);
+        let p = tmp.path().join("zh.jsonl");
+        dump_zh_jsonl(&zh, &p).unwrap();
+        let lines = read_lines(&p);
+        assert_eq!(lines.len(), 30);
+        assert_eq!(json_field(&lines[0], "body"), zh[0].body);
+        // NUM
+        let num = gen_num_docs(30, 11);
+        let p = tmp.path().join("num.jsonl");
+        dump_num_jsonl(&num, &p).unwrap();
+        let lines = read_lines(&p);
+        assert_eq!(lines.len(), 30);
+        assert_eq!(
+            json_field(&lines[5], "val").parse::<u64>().unwrap(),
+            num[5].val_u32
+        );
     }
 }

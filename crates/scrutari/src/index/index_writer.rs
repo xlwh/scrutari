@@ -176,8 +176,12 @@ impl IndexWriter {
         let mut map = self.inner.fields_map.write();
         if let Some(&id) = map.get(name) {
             let have = self.inner.fields.read()[id as usize].clone();
+            // freq 不持久化（postings 恒带 freq，语义位不落盘），reopen 比对
+            // 以请求侧为准；pos/offsets/norms/ff_type 才是持久化特征。
+            // 此前硬编码 freq=true 导致 freq=false 字段（Number 等）reopen
+            // 必然 mismatch（M-compare 多进程 reopen 路径首次暴露）。
             let have_f = FieldFeatures {
-                freq: true,
+                freq: features.freq,
                 pos: have.pos,
                 offsets: have.offsets,
                 norms: have.norms,
