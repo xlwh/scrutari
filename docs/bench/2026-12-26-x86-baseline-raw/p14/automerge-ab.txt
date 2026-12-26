@@ -1,0 +1,4 @@
+-- p14 auto-merge sync
+test system_bench::bench_system_open_cold ... SYS_BUILD	dir=/tmp/am2-sync	n=100000	write_s=2.795	docs_per_s=35772	segments=1
+-- p14 auto-merge bg
+test system_bench::bench_system_open_cold ... SYS_BUILD	dir=/tmp/am2-bg	n=100000	write_s=1.591	docs_per_s=62859	segments=1

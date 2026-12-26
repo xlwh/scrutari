@@ -1,0 +1,17 @@
+
+running 1 test
+test compare_bench::compare_bench ... T	en	term_common(body:the)	100000
+T	en	term_medium(body:people)	13380
+T	en	term_rare(body:tundra)	6219
+T	en	and(people,world)	1619
+T	en	or4(fox,dog,river,night)	29446
+T	en	phrase(quick brown)	15
+T	en	prefix(go*)	26672
+T	en	wildcard(qu_ck)	8464
+T	en	range(num 10k..20k)	9875
+T	en	field_exists(num)	100000
+T	en	term(cat:news)	25066
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 15 filtered out; finished in 0.02s
+

@@ -1,0 +1,24 @@
+
+running 1 test
+test e2e_bench::bench_en_100k ... [en-100000] write: 100000 docs in 2.438s → 41024 docs/s (20000-doc commits)
+[en-100000] storage: 35 MB (371 bytes/doc)
+[en-100000] peak alloc (write phase): 115.1 MB
+[q] term_common(body:the)        p50=   1086.3µs  p99=   1100.8µs  min=   1082.8µs  mean=   1087.4µs  iters=100
+[q] term_medium(body:people)     p50=    200.1µs  p99=    203.4µs  min=    198.8µs  mean=    200.6µs  iters=100
+[q] term_rare(body:tundra)       p50=    127.5µs  p99=    130.6µs  min=    126.6µs  mean=    127.8µs  iters=100
+[q] and(people,world)            p50=    414.7µs  p99=    431.5µs  min=    410.7µs  mean=    415.5µs  iters=100
+[q] or4(wand=off)                p50=   1183.3µs  p99=   1204.3µs  min=   1169.3µs  mean=   1184.5µs  iters=100
+[q] or4(wand=on)                 p50=   1303.0µs  p99=   1366.0µs  min=   1291.6µs  mean=   1307.4µs  iters=100
+[q] phrase(quick brown)          p50=    383.5µs  p99=    402.2µs  min=    380.4µs  mean=    384.5µs  iters=100
+[q] prefix(go*)                  p50=    979.4µs  p99=    984.7µs  min=    975.1µs  mean=    979.7µs  iters=100
+[q] range(num 10k..20k)          p50=   2543.7µs  p99=   2551.4µs  min=   2538.0µs  mean=   2543.8µs  iters=100
+[q] field_exists(num)            p50=    736.3µs  p99=    748.2µs  min=    733.1µs  mean=    736.5µs  iters=100
+[q] term(cat:news)               p50=      6.5µs  p99=      7.5µs  min=      6.5µs  mean=      6.6µs  iters=100
+[q] regex(qu.*ck)                p50=    711.0µs  p99=    757.7µs  min=    694.8µs  mean=    715.7µs  iters=100
+[q] regex(th.*)                  p50=  12313.7µs  p99=  12824.3µs  min=  12278.8µs  mean=  12335.9µs  iters=100
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 13 filtered out; finished in 5.02s
+
+[ perf record: Woken up 30 times to write data ]
+[ perf record: Captured and wrote 7.657 MB /root/work/scrutari-perf-results/perf/e2e-en-all.data (1512 samples) ]

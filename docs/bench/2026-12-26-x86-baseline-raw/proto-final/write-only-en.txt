@@ -1,0 +1,1 @@
+test e2e_bench::bench_en_100k ... [en-100000] write: 100000 docs in 1.881s → 53155 docs/s (20000-doc commits)

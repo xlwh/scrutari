@@ -1,0 +1,9 @@
+
+running 1 test
+test compare_bench::compare_bench ... Q	en	field_exists(num)	597.3	995.8	579.7	641.9	1000
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 0.71s
+
+[ perf record: Woken up 3 times to write data ]
+[ perf record: Captured and wrote 0.991 MB /root/work/scrutari-perf-results/perf/q-en-fieldexists.data (231 samples) ]

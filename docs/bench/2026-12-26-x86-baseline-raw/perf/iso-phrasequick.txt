@@ -1,0 +1,12 @@
+
+running 1 test
+test e2e_bench::bench_en_100k ... [en-100000] write: 100000 docs in 2.446s → 40890 docs/s (20000-doc commits)
+[en-100000] storage: 35 MB (371 bytes/doc)
+[en-100000] peak alloc (write phase): 115.1 MB
+[q] phrase(quick brown)          p50=    377.4µs  p99=    388.2µs  min=    370.4µs  mean=    377.6µs  iters=100
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 14 filtered out; finished in 2.64s
+
+[ perf record: Woken up 18 times to write data ]
+[ perf record: Captured and wrote 4.682 MB /root/work/scrutari-perf-results/perf/iso-phrasequick.data (784 samples) ]

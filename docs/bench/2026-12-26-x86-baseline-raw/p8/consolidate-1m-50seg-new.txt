@@ -1,0 +1,8 @@
+
+running 1 test
+test system_bench::bench_system_consolidate ... [merge] docs=1000000 sources=50 step1-3_postings=27.386s step4_docs=0.643s step5_finish=1.991s total=30.020s
+SEG_CONSOLIDATE	segments_before=50	segments_after=1	secs=30.102	new_gen=Some(51)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 14 filtered out; finished in 30.15s
+

@@ -1,0 +1,12 @@
+
+running 1 test
+test compare_bench::compare_bench ... Q	num	range_narrow(val 100..200)	323.4	515.0	315.6	330.7	300
+Q	num	range_medium(val 0..10000)	887.9	913.4	871.9	891.2	300
+Q	num	range_wide(val 1000..1e6)	784.3	791.0	780.8	784.6	300
+Q	num	field_exists(val)	0.2	0.2	0.2	0.2	300
+Q	num	term(flag:1)	5.5	6.0	5.5	5.6	300
+Q	num	and(range,cat=a)	394.8	412.8	390.4	395.5	300
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 14 filtered out; finished in 0.75s
+

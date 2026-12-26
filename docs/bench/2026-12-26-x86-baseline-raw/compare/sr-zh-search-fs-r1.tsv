@@ -1,0 +1,15 @@
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+     Running unittests src/lib.rs (target/release/build/scrutari-bench/01e92a80e0f76129/out/scrutari_bench-01e92a80e0f76129)
+
+running 1 test
+Q	zh	term_common(body:数据)	309.3	346.3	305.1	311.4	300
+Q	zh	term_rare(body:基因组)	224.3	235.3	222.6	225.1	300
+Q	zh	probe_term(全文)	225.4	229.3	223.3	225.7	300
+Q	zh	probe_term(索引)	234.9	247.7	232.7	235.4	300
+Q	zh	probe_phrase_t(全文索引全文索引)	2255.8	2290.9	2244.4	2258.6	300
+Q	zh	or2(数据,系统)	3548.2	3620.6	3526.3	3556.6	300
+Q	zh	phrase(倒排结构)	1252.8	1332.8	1226.4	1257.8	300
+test compare_bench::compare_bench ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 2.51s
+

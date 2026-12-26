@@ -1,0 +1,49 @@
+
+running 5 tests
+test e2e_bench::bench_en_100k ... [en-100000] write: 100000 docs in 2.448s → 40847 docs/s (20000-doc commits)
+[en-100000] storage: 35 MB (371 bytes/doc)
+[en-100000] peak alloc (write phase): 115.1 MB
+[q] term_common(body:the)        p50=   1092.3µs  p99=   1098.1µs  min=   1072.7µs  mean=   1091.0µs  iters=100
+[q] term_medium(body:people)     p50=    196.5µs  p99=    199.8µs  min=    195.4µs  mean=    196.9µs  iters=100
+[q] term_rare(body:tundra)       p50=    127.8µs  p99=    131.6µs  min=    126.7µs  mean=    128.1µs  iters=100
+[q] and(people,world)            p50=    414.2µs  p99=    428.1µs  min=    410.1µs  mean=    414.9µs  iters=100
+[q] or4(wand=off)                p50=   1179.1µs  p99=   2142.0µs  min=   1139.4µs  mean=   1214.2µs  iters=100
+[q] or4(wand=on)                 p50=   1303.4µs  p99=   1384.5µs  min=   1290.8µs  mean=   1308.9µs  iters=100
+[q] phrase(quick brown)          p50=    385.2µs  p99=    404.4µs  min=    381.5µs  mean=    385.8µs  iters=100
+[q] prefix(go*)                  p50=    984.6µs  p99=    988.9µs  min=    979.5µs  mean=    984.7µs  iters=100
+[q] range(num 10k..20k)          p50=   2555.5µs  p99=   2562.9µs  min=   2548.6µs  mean=   2555.6µs  iters=100
+[q] field_exists(num)            p50=    738.9µs  p99=    745.9µs  min=    736.7µs  mean=    739.2µs  iters=100
+[q] term(cat:news)               p50=      7.0µs  p99=      7.1µs  min=      6.9µs  mean=      7.0µs  iters=100
+[q] regex(qu.*ck)                p50=    709.3µs  p99=    720.3µs  min=    704.4µs  mean=    709.4µs  iters=100
+[q] regex(th.*)                  p50=  12282.2µs  p99=  19079.2µs  min=  11993.1µs  mean=  12457.9µs  iters=100
+ok
+test e2e_bench::bench_numeric_100k ... [num-100000] write: 100000 docs in 0.341s → 293013 docs/s
+[num-100000] storage: 7 MB (75 bytes/doc)
+[num-100000] peak alloc (write phase): 31.5 MB
+[q] range_narrow(val 100..200)   p50=   1104.5µs  p99=   1115.1µs  min=   1099.6µs  mean=   1105.0µs  iters=100
+[q] range_medium(val 0..10000)   p50=   3089.4µs  p99=   3097.7µs  min=   3047.1µs  mean=   3075.3µs  iters=100
+[q] range_wide(val 1000..1e6)    p50=   4301.0µs  p99=   4696.4µs  min=   4224.9µs  mean=   4333.1µs  iters=100
+[q] field_exists(val)            p50=    719.3µs  p99=    721.0µs  min=    716.7µs  mean=    719.1µs  iters=100
+[q] term(flag:1)                 p50=      9.2µs  p99=      9.7µs  min=      9.1µs  mean=      9.2µs  iters=100
+[q] and(range,cat=a)             p50=   1839.2µs  p99=   1845.4µs  min=   1833.7µs  mean=   1839.1µs  iters=100
+ok
+test e2e_bench::bench_zh_100k ... [zh-100000] write: 100000 docs in 2.321s → 43086 docs/s
+[zh-100000] storage: 22 MB (234 bytes/doc)
+[zh-100000] peak alloc (write phase): 140.2 MB
+[q] zh term_common(数据)           p50=    318.1µs  p99=    328.3µs  min=    315.3µs  mean=    319.0µs  iters=100
+[q] zh term_rare(基因组)            p50=    225.5µs  p99=    229.7µs  min=    224.0µs  mean=    225.9µs  iters=100
+[q] zh or2(wand=off)             p50=   3402.9µs  p99=   5438.1µs  min=   3391.3µs  mean=   3677.4µs  iters=100
+[q] zh or2(wand=on)              p50=   3010.7µs  p99=   3031.0µs  min=   2921.4µs  mean=   3004.8µs  iters=100
+[q] zh phrase(全文索引)              p50=    891.7µs  p99=    899.0µs  min=    885.7µs  mean=    891.7µs  iters=100
+ok
+test system_bench::bench_system_open_cold ... SYS_BUILD	dir=/root/work/scrutari-perf-results/idx-en-100k	n=100000	write_s=2.588	docs_per_s=38641
+ok
+test system_bench::bench_system_parallel_read ... SYS_PARALLEL	kind=fs	threads=1	queries=120	secs=0.134	qps=892	us_per_q=1120.6	checksum=ok
+SYS_PARALLEL	kind=fs	threads=2	queries=240	secs=0.156	qps=1537	us_per_q=650.5	checksum=ok
+SYS_PARALLEL	kind=fs	threads=4	queries=480	secs=0.191	qps=2507	us_per_q=398.8	checksum=ok
+SYS_PARALLEL	kind=fs	threads=8	queries=960	secs=0.274	qps=3505	us_per_q=285.3	checksum=ok
+SYS_PARALLEL	kind=fs	threads=16	queries=1920	secs=0.411	qps=4669	us_per_q=214.2	checksum=ok
+ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 16.41s
+

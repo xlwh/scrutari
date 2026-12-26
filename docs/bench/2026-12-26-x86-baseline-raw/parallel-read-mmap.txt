@@ -1,0 +1,13 @@
+
+running 1 test
+test system_bench::bench_system_parallel_read ... SYS_PARALLEL	kind=mmap	threads=1	queries=600	secs=0.451	qps=1331	us_per_q=751.5	checksum=ok
+SYS_PARALLEL	kind=mmap	threads=2	queries=1200	secs=0.496	qps=2420	us_per_q=413.2	checksum=ok
+SYS_PARALLEL	kind=mmap	threads=4	queries=2400	secs=0.577	qps=4158	us_per_q=240.5	checksum=ok
+SYS_PARALLEL	kind=mmap	threads=8	queries=4800	secs=0.811	qps=5916	us_per_q=169.0	checksum=ok
+SYS_PARALLEL	kind=mmap	threads=12	queries=7200	secs=0.977	qps=7370	us_per_q=135.7	checksum=ok
+SYS_PARALLEL	kind=mmap	threads=16	queries=9600	secs=1.280	qps=7502	us_per_q=133.3	checksum=ok
+SYS_PARALLEL	kind=mmap	threads=23	queries=13800	secs=1.593	qps=8665	us_per_q=115.4	checksum=ok
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 13 filtered out; finished in 8.83s
+

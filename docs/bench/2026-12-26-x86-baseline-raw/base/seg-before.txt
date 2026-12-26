@@ -1,0 +1,14 @@
+
+running 1 test
+test system_bench::bench_system_consolidate ... SEG_QUERY	kind=fs	segments=50	term(the)                 	p50_us=  13669.1
+SEG_QUERY	kind=fs	segments=50	term(tundra)              	p50_us=   2014.6
+SEG_QUERY	kind=fs	segments=50	or4(fox,dog,river,night)  	p50_us=  21210.9
+SEG_QUERY	kind=fs	segments=50	phrase(quick brown)       	p50_us=  11157.1
+SEG_QUERY	kind=fs	segments=50	prefix(go*)               	p50_us=  19111.7
+SEG_QUERY	kind=fs	segments=50	regex(th.*)               	p50_us= 126412.2
+SEG_QUERY	kind=fs	segments=50	range(num 10k..20k)       	p50_us=  26903.1
+SEG_QUERY	kind=fs	segments=50	field_exists(num)         	p50_us=   7256.0
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 14 filtered out; finished in 5.11s
+

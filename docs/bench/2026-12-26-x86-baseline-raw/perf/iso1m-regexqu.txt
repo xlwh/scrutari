@@ -1,0 +1,10 @@
+
+running 1 test
+test system_bench::bench_system_open_cold ... SYS_OPEN	kind=mmap	n=1000000	index_open_ms=0.14	searcher_open_ms_med=0.66	searcher_open_ms_min=0.65
+SYS_COLD	kind=mmap	regex(qu.*ck)             	first_us=   1591.5	warm_p50_us=    876.6
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 14 filtered out; finished in 0.46s
+
+[ perf record: Woken up 3 times to write data ]
+[ perf record: Captured and wrote 0.667 MB /root/work/scrutari-perf-results/perf/iso1m-regexqu.data (149 samples) ]

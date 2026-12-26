@@ -1,0 +1,12 @@
+
+running 1 test
+test compare_bench::compare_bench ... T	num	range_narrow(val 100..200)	8025
+T	num	range_medium(val 0..10000)	80158
+T	num	range_wide(val 1000..1e6)	20031
+T	num	field_exists(val)	100000
+T	num	term(flag:1)	50274
+T	num	and(range,cat=a)	10125
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 14 filtered out; finished in 0.02s
+

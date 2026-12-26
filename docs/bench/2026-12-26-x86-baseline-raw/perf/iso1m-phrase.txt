@@ -1,0 +1,10 @@
+
+running 1 test
+test system_bench::bench_system_open_cold ... SYS_OPEN	kind=mmap	n=1000000	index_open_ms=0.14	searcher_open_ms_med=0.70	searcher_open_ms_min=0.67
+SYS_COLD	kind=mmap	phrase(quick brown)       	first_us=   1922.1	warm_p50_us=   1857.7
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 14 filtered out; finished in 0.95s
+
+[ perf record: Woken up 6 times to write data ]
+[ perf record: Captured and wrote 1.269 MB /root/work/scrutari-perf-results/perf/iso1m-phrase.data (295 samples) ]

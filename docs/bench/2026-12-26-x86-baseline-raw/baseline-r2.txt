@@ -1,0 +1,41 @@
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+     Running unittests src/lib.rs (target/release/build/scrutari-bench/01e92a80e0f76129/out/scrutari_bench-01e92a80e0f76129)
+
+running 3 tests
+test e2e_bench::bench_en_100k ... [en-100k] write: 100000 docs in 2.414s → 41429 docs/s (20000-doc commits)
+[en-100k] storage: 35 MB (371 bytes/doc)
+[en-100k] peak alloc (write phase): 115.1 MB
+[q] term_common(body:the)        p50=    914.8µs  p99=    925.5µs  min=    902.0µs  mean=    914.4µs  iters=100
+[q] term_medium(body:people)     p50=    199.6µs  p99=    203.2µs  min=    198.2µs  mean=    199.9µs  iters=100
+[q] term_rare(body:tundra)       p50=    127.1µs  p99=    130.5µs  min=    126.1µs  mean=    127.5µs  iters=100
+[q] and(people,world)            p50=    398.7µs  p99=    407.7µs  min=    393.9µs  mean=    399.2µs  iters=100
+[q] or4(wand=off)                p50=   1184.3µs  p99=   1209.4µs  min=   1152.8µs  mean=   1182.4µs  iters=100
+[q] or4(wand=on)                 p50=   1303.3µs  p99=   1533.9µs  min=   1276.0µs  mean=   1328.8µs  iters=100
+[q] phrase(quick brown)          p50=    378.5µs  p99=    396.0µs  min=    374.3µs  mean=    379.5µs  iters=100
+[q] prefix(go*)                  p50=    964.3µs  p99=    970.4µs  min=    960.9µs  mean=    964.8µs  iters=100
+[q] range(num 10k..20k)          p50=   2576.4µs  p99=   2611.9µs  min=   2568.4µs  mean=   2579.1µs  iters=100
+[q] field_exists(num)            p50=    752.5µs  p99=    763.1µs  min=    749.9µs  mean=    752.8µs  iters=100
+[q] term(cat:news)               p50=      7.0µs  p99=      7.5µs  min=      7.0µs  mean=      7.0µs  iters=100
+ok
+test e2e_bench::bench_numeric_100k ... [num-100k] write: 100000 docs in 0.330s → 303328 docs/s
+[num-100k] storage: 7 MB (75 bytes/doc)
+[num-100k] peak alloc (write phase): 31.5 MB
+[q] range_narrow(val 100..200)   p50=   1123.5µs  p99=   1148.4µs  min=   1118.3µs  mean=   1124.3µs  iters=100
+[q] range_medium(val 0..10000)   p50=   3045.7µs  p99=   3609.5µs  min=   3014.6µs  mean=   3061.6µs  iters=100
+[q] range_wide(val 1000..1e6)    p50=   4269.7µs  p99=   4338.8µs  min=   4253.7µs  mean=   4272.6µs  iters=100
+[q] field_exists(val)            p50=    752.5µs  p99=    777.3µs  min=    749.6µs  mean=    754.8µs  iters=100
+[q] term(flag:1)                 p50=      9.0µs  p99=      9.1µs  min=      8.9µs  mean=      9.0µs  iters=100
+[q] and(range,cat=a)             p50=   1790.8µs  p99=   1808.4µs  min=   1785.2µs  mean=   1791.4µs  iters=100
+ok
+test e2e_bench::bench_zh_100k ... [zh-100k] write: 100000 docs in 2.244s → 44556 docs/s
+[zh-100k] storage: 22 MB (234 bytes/doc)
+[zh-100k] peak alloc (write phase): 140.2 MB
+[q] zh term_common(数据)           p50=    311.6µs  p99=    327.9µs  min=    307.2µs  mean=    312.4µs  iters=100
+[q] zh term_rare(基因组)            p50=    224.3µs  p99=    228.3µs  min=    222.3µs  mean=    224.6µs  iters=100
+[q] zh or2(wand=off)             p50=   3239.7µs  p99=   3313.5µs  min=   3217.5µs  mean=   3258.2µs  iters=100
+[q] zh or2(wand=on)              p50=   2973.2µs  p99=   2990.6µs  min=   2963.5µs  mean=   2975.0µs  iters=100
+[q] zh phrase(全文索引)              p50=    890.6µs  p99=    918.5µs  min=    884.6µs  mean=    891.8µs  iters=100
+ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 8.22s
+

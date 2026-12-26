@@ -1,0 +1,4617 @@
+diff --git a/crates/scrutari-easy/src/writer.rs b/crates/scrutari-easy/src/writer.rs
+index 85f9054..ed63c3d 100644
+--- a/crates/scrutari-easy/src/writer.rs
++++ b/crates/scrutari-easy/src/writer.rs
+@@ -45,6 +45,17 @@ impl EasyIndex {
+         Ok(EasyIndex { writer, schema })
+     }
+ 
++    /// P13：以 mmap 目录打开（查询热路径推荐；fs 目录逐块 pread，mmap
++    /// 零拷贝读）。写侧仍可用 `open` + `FsDirectory`。
++    pub fn open_mmap(
++        root: impl Into<std::path::PathBuf>,
++        schema: Schema,
++        options: IndexOptions,
++    ) -> Result<Self> {
++        let dir = scrutari::directory::MmapDirectory::new(root)?;
++        Self::open(Box::new(dir), schema, options)
++    }
++
+     /// schema（只读）。
+     pub fn schema(&self) -> &Schema {
+         &self.schema
+@@ -74,6 +85,11 @@ impl EasyIndex {
+         Ok(crate::reader::EasyReader::new(reader, self.schema.clone()))
+     }
+ 
++    /// P14：等待后台 auto-merge 完成（同步点；未启用后台策略立即返回）。
++    pub fn wait_background_merge(&self) {
++        self.writer.wait_background_merge();
++    }
++
+     /// 合并段（透传核心 consolidation；M5c）。
+     pub fn consolidate(
+         &self,
+@@ -451,6 +467,41 @@ mod tests {
+         let r = idx.reader().unwrap();
+         assert_eq!(r.snapshot().live_doc_count(), 2);
+     }
++
++    /// P13：`open_mmap` 便捷构造（写 fs → 读 mmap）往返。
++    #[test]
++    fn test_easy_open_mmap_roundtrip() {
++        let tmp = tempfile::tempdir().unwrap();
++        {
++            let idx = EasyIndex::open(
++                Box::new(scrutari::directory::FsDirectory::new(tmp.path()).unwrap()),
++                schema(),
++                IndexOptions::default(),
++            )
++            .unwrap();
++            let mut w = idx.writer();
++            w.add_document(
++                &Document::new()
++                    .text("pk", "k1")
++                    .text("title", "hello world"),
++            )
++            .unwrap();
++            w.commit().unwrap();
++        }
++        let idx = EasyIndex::open_mmap(tmp.path(), schema(), IndexOptions::default()).unwrap();
++        let s = idx.searcher().unwrap();
++        let hits = s
++            .search(
++                &scrutari::search::Query::Term {
++                    field: "title".into(),
++                    term: b"hello".to_vec(),
++                    boost: 1.0,
++                },
++                &scrutari::search::SearchOptions::default(),
++            )
++            .unwrap();
++        assert_eq!(hits.len(), 1);
++    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/scrutari/src/analysis/standard.rs b/crates/scrutari/src/analysis/standard.rs
+index 8e6463b..f4f503f 100644
+--- a/crates/scrutari/src/analysis/standard.rs
++++ b/crates/scrutari/src/analysis/standard.rs
+@@ -95,7 +95,11 @@ pub struct StandardStream {
+     stemmer: Option<Stemmer>,
+     stopwords: HashSet<Vec<u8>>,
+     text: String,
++    /// 非 ASCII 路径的预切分段（复用容量）。
+     segments: Vec<(usize, usize)>,
++    /// ASCII 快路径：逐段惰性扫描游标（免 segments Vec + split_word_bounds）。
++    ascii_mode: bool,
++    byte_pos: usize,
+     seg_idx: usize,
+     position: u32,
+     token: Token,
+@@ -131,6 +135,8 @@ impl StandardStream {
+             stopwords,
+             text: String::new(),
+             segments: Vec::new(),
++            ascii_mode: false,
++            byte_pos: 0,
+             seg_idx: 0,
+             position: 0,
+             token: Token::default(),
+@@ -138,12 +144,102 @@ impl StandardStream {
+         }
+     }
+ 
++    /// P7：ASCII 词边界扫描（与 UAX#29 `split_word_bounds` + 含字母数字过滤
++    /// 逐字节等价：ASCII 无 Extend/Format/ZWJ/Hebrew/Katakana/Regional 类别）。
++    ///
++    /// 核心规则：字母数字 `_` 相连（WB5/8/9/10/13a/13b）；mid 字符
++    /// `.'` 在 字母-字母 / 数字-数字 之间连接（WB6/7/11/12），`:` 仅字母-字母，
++    /// `,` `;` 仅数字-数字；返回下一个含字母数字的段（无则 None）。
++    fn ascii_next_word(bytes: &[u8], pos: &mut usize) -> Option<(usize, usize)> {
++        #[inline]
++        fn is_letter(b: u8) -> bool {
++            b.is_ascii_alphabetic()
++        }
++        #[inline]
++        fn is_digit(b: u8) -> bool {
++            b.is_ascii_digit()
++        }
++        #[inline]
++        fn is_mid(b: u8) -> bool {
++            matches!(b, b'.' | b'\'' | b':' | b',' | b';')
++        }
++        let n = bytes.len();
++        let mut i = *pos;
++        while i < n {
++            let c = bytes[i];
++            if is_mid(c) {
++                // mid 不能作为段首（前一个字符已断开）→ 单字符成段被过滤
++                i += 1;
++                continue;
++            }
++            if !(c.is_ascii_alphanumeric() || c == b'_') {
++                i += 1;
++                continue;
++            }
++            let start = i;
++            let mut end = i + 1;
++            let mut has_alnum = c.is_ascii_alphanumeric();
++            loop {
++                if end >= n {
++                    break;
++                }
++                let ch = bytes[end];
++                if ch.is_ascii_alphanumeric() || ch == b'_' {
++                    // 核心字符与 `_`（ExtendNumLet）相连（WB13a/13b）
++                    end += 1;
++                    if ch.is_ascii_alphanumeric() {
++                        has_alnum = true;
++                    }
++                    continue;
++                }
++                // 尝试把 mid 与其右字符一起并入
++                let right = if end + 1 < n { bytes[end + 1] } else { break };
++                let left = bytes[end - 1];
++                let join = match ch {
++                    b'.' | b'\'' => {
++                        (is_letter(left) && is_letter(right))
++                            || (is_digit(left) && is_digit(right))
++                    }
++                    b':' => is_letter(left) && is_letter(right),
++                    b',' | b';' => is_digit(left) && is_digit(right),
++                    _ => false,
++                };
++                if join {
++                    end += 2;
++                    has_alnum = true;
++                } else {
++                    break;
++                }
++            }
++            i = end;
++            if has_alnum {
++                *pos = i;
++                return Some((start, end));
++            }
++        }
++        *pos = i;
++        None
++    }
++
+     /// 处理单段：NFC → case → accent → stopword 判断（返回 None 表示丢弃）。
+     fn process_term(
+         opts: &StandardOptions,
+         stopwords: &HashSet<Vec<u8>>,
+         seg: &str,
+     ) -> Option<String> {
++        // P3 原型：纯 ASCII 段快路径。ASCII 无组合字符 → NFC/去音标均为恒等；
++        // Unicode to_lowercase/to_uppercase 对 ASCII 与 to_ascii_* 逐字节等价。
++        if seg.is_ascii() {
++            let word = match opts.case {
++                CaseConvert::Lower => seg.to_ascii_lowercase(),
++                CaseConvert::Upper => seg.to_ascii_uppercase(),
++                CaseConvert::None => seg.to_string(),
++            };
++            if stopwords.contains(word.as_bytes()) {
++                return None;
++            }
++            return Some(word);
++        }
+         let mut word: String = seg.nfc().collect();
+         match opts.case {
+             CaseConvert::Lower => word = word.to_lowercase(),
+@@ -182,48 +278,96 @@ fn strip_nonspacing_marks(s: &str) -> String {
+ 
+ impl TokenStream for StandardStream {
+     fn reset(&mut self, text: &[u8]) -> bool {
+-        self.text = String::from_utf8_lossy(text).into_owned();
+-        self.segments = self
+-            .text
+-            .split_word_bounds()
+-            .filter(|seg| seg.chars().any(char::is_alphanumeric))
+-            .map(|seg| {
+-                let start = seg.as_ptr() as usize - self.text.as_ptr() as usize;
+-                (start, start + seg.len())
+-            })
+-            .collect();
++        // P7：复用 text 缓冲（免每字段每 doc 一次 String 分配与拷贝）
++        self.text.clear();
++        match std::str::from_utf8(text) {
++            Ok(s) => self.text.push_str(s),
++            Err(_) => self.text.push_str(&String::from_utf8_lossy(text)),
++        }
++        self.ascii_mode = self.text.is_ascii();
+         self.seg_idx = 0;
++        self.byte_pos = 0;
+         self.position = 0;
++        self.token.term.clear();
++        if !self.ascii_mode {
++            self.segments.clear();
++            let base = self.text.as_ptr() as usize;
++            for seg in self.text.split_word_bounds() {
++                if seg.chars().any(char::is_alphanumeric) {
++                    let start = seg.as_ptr() as usize - base;
++                    self.segments.push((start, start + seg.len()));
++                }
++            }
++        }
+         true
+     }
+ 
+     fn next(&mut self) -> Option<&Token> {
+-        while self.seg_idx < self.segments.len() {
+-            let (start, end) = self.segments[self.seg_idx];
+-            self.seg_idx += 1;
+-            let seg = &self.text[start..end];
+-            let Some(word) = Self::process_term(&self.opts, &self.stopwords, seg) else {
+-                continue;
+-            };
+-            let term: Vec<u8> = match &self.stemmer {
+-                Some(stemmer) => {
+-                    self.word_buf.clear();
+-                    self.word_buf.push_str(&stemmer.stem(&word));
+-                    self.word_buf.as_bytes().to_vec()
++        loop {
++            let (start, end) = if self.ascii_mode {
++                let mut bp = self.byte_pos;
++                match Self::ascii_next_word(self.text.as_bytes(), &mut bp) {
++                    Some(seg) => {
++                        self.byte_pos = bp;
++                        seg
++                    }
++                    None => {
++                        self.byte_pos = bp;
++                        return None;
++                    }
+                 }
+-                None => word.into_bytes(),
+-            };
+-            self.token = Token {
+-                term,
+-                position: self.position,
+-                start: start as u32,
+-                end: end as u32,
+-                inc: 1,
++            } else {
++                if self.seg_idx >= self.segments.len() {
++                    return None;
++                }
++                let seg = self.segments[self.seg_idx];
++                self.seg_idx += 1;
++                seg
+             };
++            let seg = &self.text[start..end];
++            // P7：ASCII 段直接小写写入复用缓冲（免 process_term 的 String 分配 +
++            // Token 每次新建 Vec 的分配）；Unicode 段保持原处理。
++            let term_slot = &mut self.token.term;
++            term_slot.clear();
++            if seg.is_ascii() {
++                match self.opts.case {
++                    CaseConvert::Lower => {
++                        term_slot.reserve(seg.len());
++                        for &b in seg.as_bytes() {
++                            term_slot.push(b.to_ascii_lowercase());
++                        }
++                    }
++                    CaseConvert::Upper => {
++                        term_slot.reserve(seg.len());
++                        for &b in seg.as_bytes() {
++                            term_slot.push(b.to_ascii_uppercase());
++                        }
++                    }
++                    CaseConvert::None => term_slot.extend_from_slice(seg.as_bytes()),
++                }
++                if !self.stopwords.is_empty() && self.stopwords.contains(term_slot.as_slice()) {
++                    continue;
++                }
++            } else {
++                let Some(word) = Self::process_term(&self.opts, &self.stopwords, seg) else {
++                    continue;
++                };
++                term_slot.extend_from_slice(word.as_bytes());
++            }
++            if let Some(stemmer) = &self.stemmer {
++                let s = std::str::from_utf8(term_slot).unwrap_or("");
++                self.word_buf.clear();
++                self.word_buf.push_str(&stemmer.stem(s));
++                term_slot.clear();
++                term_slot.extend_from_slice(self.word_buf.as_bytes());
++            }
++            self.token.position = self.position;
++            self.token.start = start as u32;
++            self.token.end = end as u32;
++            self.token.inc = 1;
+             self.position += 1;
+             return Some(&self.token);
+         }
+-        None
+     }
+ }
+ 
+@@ -250,6 +394,76 @@ mod tests {
+         StandardOptions::default()
+     }
+ 
++    /// P7：ASCII 快路径与 Unicode 分段路径逐 token 等价（含随机模糊测试）。
++    #[test]
++    fn test_ascii_fast_path_matches_unicode_segmentation() {
++        use unicode_segmentation::UnicodeSegmentation;
++
++        fn slow_tokens(s: &str) -> Vec<(String, u32, u32, u32)> {
++            let mut st = StandardStream::new(base());
++            st.reset(s.as_bytes());
++            st.ascii_mode = false;
++            st.segments.clear();
++            let base_ptr = st.text.as_ptr() as usize;
++            let segs: Vec<(usize, usize)> = st
++                .text
++                .split_word_bounds()
++                .filter(|seg| seg.chars().any(char::is_alphanumeric))
++                .map(|seg| {
++                    let start = seg.as_ptr() as usize - base_ptr;
++                    (start, start + seg.len())
++                })
++                .collect();
++            st.segments = segs;
++            st.seg_idx = 0;
++            std::iter::from_fn(|| st.next().cloned())
++                .map(|t| {
++                    (
++                        String::from_utf8(t.term).unwrap(),
++                        t.position,
++                        t.start,
++                        t.end,
++                    )
++                })
++                .collect()
++        }
++
++        let cases = [
++            "Hello, world! 12.34...done",
++            "don't can't it's",
++            "snake_case_name a_ _b ___",
++            "1,000 1;2 1:2 a:b a,b a.b a.1 1.a a'b 1'2",
++            "a.b.c a..b a.'b",
++            "foo-bar/baz+qux=1",
++            "UPPER lower MiXeD 123abc abc123 _1a1_",
++            "   multiple   spaces\tand\ttabs\nnewline\r\ncrlf ",
++            "a\u{0}b",
++            "abc_def.ghi,jkl;mno:pqr",
++        ];
++        for s in cases {
++            assert_eq!(tokens(base(), s), slow_tokens(s), "mismatch on {s:?}");
++        }
++        // 确定性伪随机 ASCII 串（含所有特殊 mid/分隔字符）模糊对拍
++        const ALPHA: &[u8] =
++            b"abzAZ09.'_:,; -/+!()\t\n\r";
++        let mut state: u64 = 0x9e3779b97f4a7c15;
++        let mut next_rand = || {
++            state ^= state << 13;
++            state ^= state >> 7;
++            state ^= state << 17;
++            state
++        };
++        for _ in 0..3000 {
++            let len = (next_rand() % 24) as usize;
++            let mut s = String::new();
++            for _ in 0..len {
++                let b = ALPHA[(next_rand() % ALPHA.len() as u64) as usize];
++                s.push(b as char);
++            }
++            assert_eq!(tokens(base(), &s), slow_tokens(&s), "mismatch on {s:?}");
++        }
++    }
++
+     #[test]
+     fn test_basic_english() {
+         let got = tokens(base(), "The quick brown fox jumps over the lazy dog");
+diff --git a/crates/scrutari/src/common/varint.rs b/crates/scrutari/src/common/varint.rs
+index d20835b..cbe0026 100644
+--- a/crates/scrutari/src/common/varint.rs
++++ b/crates/scrutari/src/common/varint.rs
+@@ -105,9 +105,23 @@ pub fn encode_var_u32_slice(vals: &[u32], out: &mut Vec<u8>) {
+ }
+ 
+ /// 解码 `count` 个 varint `u32`；返回消耗字节数（非法输入返回 usize::MAX）。
++///
++/// P12：单字节 varint 快路径（位置 delta 绝大多数 < 128），跳过函数调用与
++/// 逐字节 shift 循环。
++#[inline(always)]
+ pub fn decode_var_u32_slice(input: &[u8], count: usize, out: &mut [u32]) -> usize {
+     let mut off = 0usize;
++    let len = input.len();
+     for slot in out.iter_mut().take(count) {
++        if off >= len {
++            return usize::MAX;
++        }
++        let b0 = input[off];
++        if b0 < 0x80 {
++            *slot = b0 as u32;
++            off += 1;
++            continue;
++        }
+         let (v, used) = decode_var_u32(input, off);
+         if used == 0 {
+             return usize::MAX;
+@@ -118,6 +132,39 @@ pub fn decode_var_u32_slice(input: &[u8], count: usize, out: &mut [u32]) -> usiz
+     off
+ }
+ 
++/// 跳过 `count` 个 varint `u32`（不写出解码值）；返回消耗字节数（非法输入返回 usize::MAX）。
++///
++/// P5：惰性 pos/pay 解码用——为下一块定位只需块长度，无需解码数值。
++/// P12：单字节快路径（且强制内联——体积增大后 LLVM 不再内联到
++/// decode_next_block，perf 实证 or2 出现 skip_var 独立帧 +1.2%）。
++#[inline(always)]
++pub fn skip_var_u32_slice(input: &[u8], count: usize) -> usize {
++    let mut i = 0usize;
++    let len = input.len();
++    for _ in 0..count {
++        if i >= len {
++            return usize::MAX;
++        }
++        if input[i] < 0x80 {
++            i += 1;
++            continue;
++        }
++        let mut n = 0u8;
++        loop {
++            if i >= len || n >= 5 {
++                return usize::MAX;
++            }
++            let b = input[i];
++            i += 1;
++            n += 1;
++            if b & 0x80 == 0 {
++                break;
++            }
++        }
++    }
++    i
++}
++
+ /// zigzag 逆变换。
+ pub fn zigzag_decode(v: u64) -> i64 {
+     ((v >> 1) as i64) ^ -((v & 1) as i64)
+diff --git a/crates/scrutari/src/formats/fastfield.rs b/crates/scrutari/src/formats/fastfield.rs
+index 31f170b..8f44b6a 100644
+--- a/crates/scrutari/src/formats/fastfield.rs
++++ b/crates/scrutari/src/formats/fastfield.rs
+@@ -228,6 +228,21 @@ impl FastFieldWriter {
+     }
+ }
+ 
++/// P11：`get()` 的块/尾块缓存（最近两块原始字节 + 尾块解析值）。
++///
++/// 原实现每次 get 分配三个 Vec（block bytes + 2×4KB lo/hi）+ 整块解 1024
++/// 值 + read_at；缓存原始块字节后命中时零 IO，且只解目标 128 值 chunk
++/// （BitPacker4x 以 128 为独立解压单元 → 解压量 1/8）。尾块 varint 一次
++/// 解析全缓存（原每个尾 doc 重读+从头解析）。
++#[derive(Debug)]
++struct FfGetCache {
++    /// 最近读取块原始字节：[(block_idx, bytes); 2]，`cur` 指向最新。
++    blocks: [(usize, Vec<u8>); 2],
++    cur: usize,
++    /// 尾块解析值（懒加载）。
++    tail: Option<Vec<u64>>,
++}
++
+ /// fastfield 只读列。
+ #[derive(Debug)]
+ pub struct FastFieldReader {
+@@ -240,12 +255,17 @@ pub struct FastFieldReader {
+     blocks_start: u64,
+     tail_start: u64,
+     tail_count: u32,
++    /// 文件 body 末尾（尾块 varint 区结束；一次读入避免逐字节 read_at）。
++    tail_end: u64,
++    /// P11：get() 热块/尾块缓存（P14：读写锁读多写少——命中路径只持读锁，
++    /// 多线程并发 doc_value 无写锁竞争；写锁只在首读块/尾块时短暂持有）。
++    cache: std::sync::RwLock<FfGetCache>,
+ }
+ 
+ impl FastFieldReader {
+     /// 打开列（slice = 完整文件，内部校验头尾与 crc）。
+     pub fn open(slice: FileSlice, verify: bool) -> Result<Self> {
+-        let (body_start, _body_end) = validate_file(&slice, FileKind::Fastfield, verify)?;
++        let (body_start, body_end) = validate_file(&slice, FileKind::Fastfield, verify)?;
+         let mut head = [0u8; 9];
+         slice.read_at(body_start, &mut head)?;
+         let ff_type = FFType::from_u8(head[0])
+@@ -274,9 +294,26 @@ impl FastFieldReader {
+             blocks_start,
+             tail_start,
+             tail_count,
++            tail_end: body_end,
++            cache: std::sync::RwLock::new(FfGetCache {
++                blocks: [(usize::MAX, Vec::new()), (usize::MAX, Vec::new())],
++                cur: 0,
++                tail: None,
++            }),
+         })
+     }
+ 
++    /// 尾块原始 varint 字节（一次读入）。
++    fn read_tail_raw(&self) -> Result<Vec<u8>> {
++        let start = self.tail_start + 4;
++        if self.tail_end <= start {
++            return Ok(Vec::new());
++        }
++        let mut buf = vec![0u8; (self.tail_end - start) as usize];
++        self.slice.read_at(start, &mut buf)?;
++        Ok(buf)
++    }
++
+     /// 列类型。
+     pub fn ff_type(&self) -> FFType {
+         self.ff_type
+@@ -312,7 +349,49 @@ impl FastFieldReader {
+         Ok(buf)
+     }
+ 
++    /// P11：从块原始字节中只解目标值所在的 128 值 chunk，取内部 u64 表示。
++    ///
++    /// 块布局：u32 族 `[bits][8×chunk]`；u64 族 `lo 块 || hi 块`（各自带 bits）。
++    /// BitPacker4x 的 chunk 为独立解压单元 → 只需读目标 chunk 的字节。
++    fn raw_at_from_block(&self, block_bytes: &[u8], in_block: usize) -> Result<u64> {
++        let chunk = in_block / BP_CHUNK;
++        let idx = in_block % BP_CHUNK;
++        let packer = BitPacker4x::new();
++        let unpack_chunk = |stream: &[u8], bits: u8| -> Result<u32> {
++            if bits == 0 {
++                return Ok(0);
++            }
++            let per = (bits as usize * FF_BLOCK / 8) / (FF_BLOCK / BP_CHUNK);
++            let off = 1 + chunk * per;
++            let packed = stream
++                .get(off..off + per)
++                .ok_or_else(|| ScrutariError::corrupted_msg("ff chunk truncated"))?;
++            let mut vals = [0u32; BP_CHUNK];
++            packer.decompress(packed, &mut vals, bits);
++            Ok(vals[idx])
++        };
++        let bits_lo = *block_bytes
++            .first()
++            .ok_or_else(|| ScrutariError::corrupted_msg("ff block truncated"))?;
++        let lo = unpack_chunk(block_bytes, bits_lo)?;
++        if self.ff_type.is_u64_family() {
++            let lo_len = 1 + bits_lo as usize * FF_BLOCK / 8;
++            let hi_stream = block_bytes
++                .get(lo_len..)
++                .ok_or_else(|| ScrutariError::corrupted_msg("ff hi stream truncated"))?;
++            let bits_hi = *hi_stream
++                .first()
++                .ok_or_else(|| ScrutariError::corrupted_msg("ff hi block truncated"))?;
++            let hi = unpack_chunk(hi_stream, bits_hi)?;
++            Ok(((hi as u64) << 32) | lo as u64)
++        } else {
++            Ok(lo as u64)
++        }
++    }
++
+     /// 读取 doc 的值（越界 = 零值，稠密语义）。
++    ///
++    /// P11：块字节 2 槽缓存（命中零 IO）+ 只解 128 值 chunk + 尾块解析值缓存。
+     pub fn get(&self, doc: u32) -> Result<FFValue> {
+         if doc >= self.doc_count {
+             return Ok(self.ff_type.zero());
+@@ -321,35 +400,83 @@ impl FastFieldReader {
+         let n_full = self.n_blocks as usize;
+         if d < n_full * FF_BLOCK {
+             let b = d / FF_BLOCK;
+-            let mut lo = vec![0u32; FF_BLOCK];
+-            let mut hi = vec![0u32; FF_BLOCK];
+-            self.decode_block(b, &mut lo, &mut hi)?;
+             let i = d % FF_BLOCK;
+-            let raw = if self.ff_type.is_u64_family() {
+-                ((hi[i] as u64) << 32) | lo[i] as u64
++            // P14 快路径：读锁命中（多线程并发读无写锁竞争；不更新 LRU 顺序）
++            {
++                let cache = self.cache.read().unwrap_or_else(|p| p.into_inner());
++                for slot in 0..2 {
++                    if cache.blocks[slot].0 == b {
++                        let raw = self.raw_at_from_block(&cache.blocks[slot].1, i)?;
++                        drop(cache);
++                        return Ok(self.decode_raw(raw));
++                    }
++                }
++            }
++            // miss：写锁加载（double-check，避免并发重复解码覆盖）
++            let mut cache = self.cache.write().unwrap_or_else(|p| p.into_inner());
++            let slot = if cache.blocks[cache.cur].0 == b {
++                cache.cur
++            } else if cache.blocks[1 - cache.cur].0 == b {
++                cache.cur = 1 - cache.cur;
++                cache.cur
+             } else {
+-                lo[i] as u64
++                let start = self.blocks_start + self.offsets[b];
++                let end = self.blocks_start + self.offsets[b + 1];
++                let len = (end - start) as usize;
++                let slot = 1 - cache.cur;
++                let buf = &mut cache.blocks[slot].1;
++                buf.clear();
++                buf.resize(len, 0);
++                self.slice.read_at(start, buf)?;
++                cache.blocks[slot].0 = b;
++                cache.cur = slot;
++                slot
+             };
++            let raw = self.raw_at_from_block(&cache.blocks[slot].1, i)?;
++            drop(cache);
+             Ok(self.decode_raw(raw))
+         } else {
+-            // 尾块 varint 顺序解码（逐字节 LEB128，避免越过文件尾）
++            // 尾块 varint：首次 get 解析全部尾值并缓存
+             let idx = d - n_full * FF_BLOCK;
+-            let mut at = self.tail_start + 4;
+-            let mut raw = 0u64;
+-            for _ in 0..=idx {
+-                raw = 0;
+-                let mut shift = 0u32;
+-                loop {
+-                    let mut b = [0u8; 1];
+-                    self.slice.read_at(at, &mut b)?;
+-                    at += 1;
+-                    raw |= ((b[0] & 0x7F) as u64) << shift;
+-                    if b[0] & 0x80 == 0 {
+-                        break;
++            let raw = {
++                let cache = self.cache.read().unwrap_or_else(|p| p.into_inner());
++                cache.tail.as_ref().and_then(|v| v.get(idx).copied())
++            };
++            let raw = match raw {
++                Some(v) => v,
++                None => {
++                    let mut cache = self.cache.write().unwrap_or_else(|p| p.into_inner());
++                    if cache.tail.is_none() {
++                        let buf = self.read_tail_raw()?;
++                        let mut vals = Vec::with_capacity(self.tail_count as usize);
++                        let mut at = 0usize;
++                        for _ in 0..self.tail_count {
++                            let mut raw = 0u64;
++                            let mut shift = 0u32;
++                            loop {
++                                let b = *buf.get(at).ok_or_else(|| {
++                                    ScrutariError::corrupted_msg("ff tail truncated")
++                                })?;
++                                at += 1;
++                                raw |= ((b & 0x7F) as u64) << shift;
++                                if b & 0x80 == 0 {
++                                    break;
++                                }
++                                shift += 7;
++                            }
++                            vals.push(raw);
++                        }
++                        cache.tail = Some(vals);
+                     }
+-                    shift += 7;
++                    let raw = *cache
++                        .tail
++                        .as_ref()
++                        .and_then(|v| v.get(idx))
++                        .ok_or_else(|| ScrutariError::corrupted_msg("ff tail truncated"))?;
++                    drop(cache);
++                    raw
+                 }
+-            }
++            };
+             Ok(self.decode_raw(raw))
+         }
+     }
+@@ -383,18 +510,20 @@ impl FastFieldReader {
+             }
+             Ok(FF_BLOCK)
+         } else if block == n_blocks && self.tail_count > 0 {
+-            // 尾块：tail_start + 4 起连续 varint（逐字节 LEB128）
+-            let mut at = self.tail_start + 4;
++            // 尾块：一次读入 tail 区后按 varint 解析
++            let buf = self.read_tail_raw()?;
++            let mut at = 0usize;
+             let mut count = 0usize;
+             while count < self.tail_count as usize && count < FF_BLOCK {
+                 let mut raw = 0u64;
+                 let mut shift = 0u32;
+                 loop {
+-                    let mut b = [0u8; 1];
+-                    self.slice.read_at(at, &mut b)?;
++                    let b = *buf
++                        .get(at)
++                        .ok_or_else(|| ScrutariError::corrupted_msg("ff tail truncated"))?;
+                     at += 1;
+-                    raw |= ((b[0] & 0x7F) as u64) << shift;
+-                    if b[0] & 0x80 == 0 {
++                    raw |= ((b & 0x7F) as u64) << shift;
++                    if b & 0x80 == 0 {
+                         break;
+                     }
+                     shift += 7;
+@@ -427,17 +556,18 @@ pub fn iter_values(r: &FastFieldReader) -> Result<Vec<FFValue>> {
+         }
+     }
+     if r.tail_count > 0 {
+-        let mut at = r.tail_start + 4;
++        let buf = r.read_tail_raw()?;
++        let mut at = 0usize;
+         for _ in 0..r.tail_count {
+-            // 逐字节 LEB128（文件尾安全）
+             let mut raw = 0u64;
+             let mut shift = 0u32;
+             loop {
+-                let mut b = [0u8; 1];
+-                r.slice.read_at(at, &mut b)?;
++                let b = *buf
++                    .get(at)
++                    .ok_or_else(|| ScrutariError::corrupted_msg("ff tail truncated"))?;
+                 at += 1;
+-                raw |= ((b[0] & 0x7F) as u64) << shift;
+-                if b[0] & 0x80 == 0 {
++                raw |= ((b & 0x7F) as u64) << shift;
++                if b & 0x80 == 0 {
+                     break;
+                 }
+                 shift += 7;
+diff --git a/crates/scrutari/src/formats/postings.rs b/crates/scrutari/src/formats/postings.rs
+index 057e655..6960bb4 100644
+--- a/crates/scrutari/src/formats/postings.rs
++++ b/crates/scrutari/src/formats/postings.rs
+@@ -14,7 +14,9 @@
+ 
+ use crate::common::bitpack;
+ use crate::common::checksum::crc32_extend;
+-use crate::common::varint::{decode_var_u32_slice, encode_var_u32, encode_var_u32_slice};
++use crate::common::varint::{
++    decode_var_u32_slice, encode_var_u32, encode_var_u32_slice, skip_var_u32_slice,
++};
+ use crate::directory::{FileSlice, IndexFileWriter};
+ use crate::error::{Result, ScrutariError};
+ use crate::formats::terms::TermMeta;
+@@ -398,6 +400,11 @@ pub struct ByteWindow<'s> {
+     buf: Vec<u8>,
+     win_start: u64,
+     win_len: usize,
++    /// P10：单次窗口读取上限（按 term 规模估计；默认 WINDOW_SIZE）。
++    /// 原实现固定读 256KB：merge 中大量 1~10 doc 的 term（pk/num/price）
++    /// 每 term 都 pread+清零 256KB → 内存放大 1e4 倍（perf：_copy_to_iter
++    /// 20.6% + memset 7.4%）。按 meta 估计流大小后读放大消除。
++    cap: usize,
+ }
+ 
+ /// 窗口默认容量。
+@@ -414,9 +421,17 @@ impl<'s> ByteWindow<'s> {
+             buf: Vec::new(),
+             win_start: 0,
+             win_len: 0,
++            cap: WINDOW_SIZE,
+         }
+     }
+ 
++    /// P10：带读取上限的窗口（`cap` 按 term 流字节数估计，上限 WINDOW_SIZE）。
++    pub fn with_cap(slice: &'s FileSlice, cap: usize) -> Self {
++        let mut w = Self::new(slice);
++        w.cap = cap.clamp(256, WINDOW_SIZE);
++        w
++    }
++
+     /// 确保绝对区间 [off, off+len) 可读；成功后可用 [`view`](Self::view) 读取。
+     pub fn ensure(&mut self, off: u64, len: usize) -> Result<()> {
+         let avail = self.slice.len();
+@@ -431,10 +446,11 @@ impl<'s> ByteWindow<'s> {
+         if off >= self.win_start && (off + len as u64) <= (self.win_start + self.win_len as u64) {
+             return Ok(());
+         }
+-        let want = len.max(WINDOW_SIZE).min((avail - off) as usize);
+-        self.buf.clear();
+-        self.buf.resize(want, 0);
+-        self.slice.read_at(off, &mut self.buf)?;
++        let want = len.max(self.cap).min((avail - off) as usize);
++        if self.buf.len() < want {
++            self.buf.resize(want, 0); // 仅扩容时清零一次（避免每次重载 memset）
++        }
++        self.slice.read_at(off, &mut self.buf[..want])?;
+         self.win_start = off;
+         self.win_len = want;
+         Ok(())
+@@ -483,9 +499,17 @@ pub struct PostingsIter<'s> {
+     /// 已解码的 doc 总数（跨块累计，顺序推进终止条件）。
+     docs_decoded: usize,
+     done: bool,
+-    /// 当前 doc 的位置切片范围。
+-    cur_pos_range: (usize, usize),
+-    cur_off_range: (usize, usize),
++    /// 当前 doc 在块内的下标与 freq（P5 惰性 pos/pay：range 延迟到访问时计算）。
++    cur_bi: usize,
++    cur_freq: u32,
++    /// 当前块 pos/pay 尚未解码（P5）：仅记录了块在流中的起始偏移。
++    pos_pending: bool,
++    pay_pending: bool,
++    pos_block_off: u64,
++    pay_block_off: u64,
++    /// P12：skip 数组整块缓存（首次 seek/skip 读入；原每次二分 read_skip_entry
++    /// 都借 doc 窗口 ensure，在 doc 块区与 skip 区之间来回 pread 抖动）。
++    skip_arr: Option<Vec<u8>>,
+ }
+ 
+ impl<'s> PostingsIter<'s> {
+@@ -498,10 +522,16 @@ impl<'s> PostingsIter<'s> {
+         has_pos: bool,
+         has_off: bool,
+     ) -> Self {
++        // P10：按 term 元数据估计三流字节数，作为窗口读取上限（消除小 term
++        // 每次 pread/清零 256KB 的放大；大 term 仍用完整 256KB 窗口顺序读）
++        let nblocks = (meta.docs_count as usize).div_ceil(DOCS_PER_BLOCK);
++        let doc_cap = (meta.docs_count as usize) * 3 + nblocks * 64 + 256;
++        let pos_cap = (meta.freq_sum as usize) * 2 + nblocks * 64 + 256;
++        let pay_cap = (meta.freq_sum as usize) * 5 + nblocks * 64 + 256;
+         PostingsIter {
+-            doc_w: ByteWindow::new(doc_slice),
+-            pos_w: pos_slice.map(ByteWindow::new),
+-            pay_w: pay_slice.map(ByteWindow::new),
++            doc_w: ByteWindow::with_cap(doc_slice, doc_cap),
++            pos_w: pos_slice.map(|s| ByteWindow::with_cap(s, pos_cap)),
++            pay_w: pay_slice.map(|s| ByteWindow::with_cap(s, pay_cap)),
+             meta,
+             has_pos,
+             has_off,
+@@ -520,8 +550,13 @@ impl<'s> PostingsIter<'s> {
+             scratch_occ: Vec::new(),
+             docs_decoded: 0,
+             done: false,
+-            cur_pos_range: (0, 0),
+-            cur_off_range: (0, 0),
++            cur_bi: 0,
++            cur_freq: 0,
++            pos_pending: false,
++            pay_pending: false,
++            pos_block_off: 0,
++            pay_block_off: 0,
++            skip_arr: None,
+         }
+     }
+ 
+@@ -619,7 +654,8 @@ impl<'s> PostingsIter<'s> {
+                 }
+             }
+         }
+-        // pos 块（与 doc 块 1:1）
++        // pos 块（与 doc 块 1:1）：P5 惰性解码——只扫描 varint 求块长跳过，
++        // 实际解码推迟到 positions() 首次访问（打分/合取/并集路径从不读位置）。
+         if self.has_pos {
+             let occ_total: usize = freqs.iter().map(|&f| f as usize).sum();
+             let pw = self.pos_w.as_mut().expect("pos window");
+@@ -627,32 +663,21 @@ impl<'s> PostingsIter<'s> {
+             let occ_avail = (pw.slice_len() - self.pos_cur - 2) as usize;
+             let want = (occ_total * 5 + 8).min(occ_avail);
+             pw.ensure(self.pos_cur + 2, want)?;
+-            let mut deltas = std::mem::take(&mut self.scratch_occ);
+-            deltas.clear();
+-            deltas.resize(occ_total, 0u32);
+             let used;
+             {
+                 let data = pw.view(self.pos_cur + 2, want);
+-                used = decode_var_u32_slice(data, occ_total, &mut deltas);
++                used = skip_var_u32_slice(data, occ_total);
+             }
+-            self.block_pos.clear();
+-            self.block_pos_start.clear();
+-            let mut d = 0usize;
+-            for &f in &freqs {
+-                self.block_pos_start.push(self.block_pos.len());
+-                let mut prev: u32 = 0; // per-doc restart（与写侧一致）
+-                for _ in 0..f {
+-                    let p = prev.wrapping_add(deltas[d]);
+-                    d += 1;
+-                    self.block_pos.push(p);
+-                    prev = p;
+-                }
++            debug_assert_ne!(used, usize::MAX, "pos skip failed");
++            if used == usize::MAX {
++                self.done = true;
++                return Ok(false);
+             }
+-            debug_assert_eq!(d, occ_total);
++            self.pos_block_off = self.pos_cur;
++            self.pos_pending = true;
+             self.pos_cur += (2 + used) as u64;
+-            self.scratch_occ = deltas;
+         }
+-        // pay 块（与 doc 块 1:1）
++        // pay 块（与 doc 块 1:1）：同 pos，惰性解码。
+         if self.has_off {
+             let occ_total: usize = freqs.iter().map(|&f| f as usize).sum();
+             let pw = self.pay_w.as_mut().expect("pay window");
+@@ -660,30 +685,19 @@ impl<'s> PostingsIter<'s> {
+             let occ_avail = (pw.slice_len() - self.pay_cur - 2) as usize;
+             let want = (occ_total * 2 * 5 + 8).min(occ_avail);
+             pw.ensure(self.pay_cur + 2, want)?;
+-            let mut vals = std::mem::take(&mut self.scratch_occ);
+-            vals.clear();
+-            vals.resize(occ_total * 2, 0u32);
+             let used;
+             {
+                 let data = pw.view(self.pay_cur + 2, want);
+-                used = decode_var_u32_slice(data, occ_total * 2, &mut vals);
++                used = skip_var_u32_slice(data, occ_total * 2);
+             }
+-            self.block_off.clear();
+-            self.block_off_start.clear();
+-            let mut v = 0usize;
+-            for &f in &freqs {
+-                self.block_off_start.push(self.block_off.len());
+-                let mut prev_end: u32 = 0; // per-doc restart（与写侧一致）
+-                for _ in 0..f {
+-                    let start = prev_end.wrapping_add(vals[v]);
+-                    let end = start + vals[v + 1];
+-                    v += 2;
+-                    self.block_off.push((start, end));
+-                    prev_end = end;
+-                }
++            debug_assert_ne!(used, usize::MAX, "pay skip failed");
++            if used == usize::MAX {
++                self.done = true;
++                return Ok(false);
+             }
++            self.pay_block_off = self.pay_cur;
++            self.pay_pending = true;
+             self.pay_cur += (2 + used) as u64;
+-            self.scratch_occ = vals;
+         }
+         self.docs = docs;
+         self.freqs = freqs;
+@@ -707,18 +721,8 @@ impl<'s> PostingsIter<'s> {
+         let bi = self.bi;
+         let doc = self.docs[bi];
+         let freq = self.freqs[bi];
+-        self.cur_pos_range = if self.has_pos {
+-            let s = self.block_pos_start[bi];
+-            (s, s + freq as usize)
+-        } else {
+-            (0, 0)
+-        };
+-        self.cur_off_range = if self.has_off {
+-            let s = self.block_off_start[bi];
+-            (s, s + freq as usize)
+-        } else {
+-            (0, 0)
+-        };
++        self.cur_bi = bi;
++        self.cur_freq = freq;
+         self.bi += 1;
+         Some((doc, freq))
+     }
+@@ -745,18 +749,8 @@ impl<'s> PostingsIter<'s> {
+                     let bi = self.bi;
+                     let doc = self.docs[bi];
+                     let freq = self.freqs[bi];
+-                    self.cur_pos_range = if self.has_pos {
+-                        let s = self.block_pos_start[bi];
+-                        (s, s + freq as usize)
+-                    } else {
+-                        (0, 0)
+-                    };
+-                    self.cur_off_range = if self.has_off {
+-                        let s = self.block_off_start[bi];
+-                        (s, s + freq as usize)
+-                    } else {
+-                        (0, 0)
+-                    };
++                    self.cur_bi = bi;
++                    self.cur_freq = freq;
+                     self.bi += 1;
+                     return Ok(Some((doc, freq)));
+                 }
+@@ -775,17 +769,14 @@ impl<'s> PostingsIter<'s> {
+             self.decode_next_block()?;
+             return Ok(self.scan_block(target));
+         }
+-        // 读取 skip 数组
+-        let n_off = self.meta.skip_start;
+-        self.doc_w.ensure(n_off, 4)?;
+-        let hdr = self.doc_w.view(n_off, 4).to_vec();
+-        let num_blocks = u32::from_le_bytes(hdr[0..4].try_into().expect("4 bytes")) as usize;
++        // 读取 skip 数组（P12：整块缓存，首次读入后零窗口切换）
++        let num_blocks = self.ensure_skip_arr()?;
+         // 二分：首个 last_doc >= target 的块
+         let mut lo = 0usize;
+         let mut hi = num_blocks;
+         while lo < hi {
+             let mid = (lo + hi) / 2;
+-            let e = self.read_skip_entry(n_off, mid);
++            let e = self.read_skip_entry(0, mid);
+             if e.0 >= target {
+                 hi = mid;
+             } else {
+@@ -796,11 +787,11 @@ impl<'s> PostingsIter<'s> {
+             self.done = true;
+             return Ok(None);
+         }
+-        let entry = self.read_skip_entry(n_off, lo);
++        let entry = self.read_skip_entry(0, lo);
+         let base = if lo == 0 {
+             0
+         } else {
+-            self.read_skip_entry(n_off, lo - 1).0
++            self.read_skip_entry(0, lo - 1).0
+         };
+         self.block_base = base;
+         self.doc_cur = entry.1;
+@@ -824,18 +815,8 @@ impl<'s> PostingsIter<'s> {
+         let bi = idx;
+         let doc = self.docs[bi];
+         let freq = self.freqs[bi];
+-        self.cur_pos_range = if self.has_pos {
+-            let s = self.block_pos_start[bi];
+-            (s, s + freq as usize)
+-        } else {
+-            (0, 0)
+-        };
+-        self.cur_off_range = if self.has_off {
+-            let s = self.block_off_start[bi];
+-            (s, s + freq as usize)
+-        } else {
+-            (0, 0)
+-        };
++        self.cur_bi = bi;
++        self.cur_freq = freq;
+         self.bi += 1;
+         Some((doc, freq))
+     }
+@@ -877,23 +858,18 @@ impl<'s> PostingsIter<'s> {
+             // 单块（≤128 docs）：无逐块元数据——保守 Continue（整块代价小）
+             return Ok(SkipPrune::Continue);
+         }
+-        let n_off = self.meta.skip_start;
+-        self.doc_w.ensure(n_off, 4)?;
+-        let num_blocks = {
+-            let hdr = self.doc_w.view(n_off, 4);
+-            u32::from_le_bytes(hdr[0..4].try_into().expect("4 bytes")) as usize
+-        };
++        let num_blocks = self.ensure_skip_arr()?;
+         // 当前块下标 = 已解码 doc 总数 − 当前块内 doc 数，再除块长
+         let cur_block = (self.docs_decoded - self.docs.len()) / DOCS_PER_BLOCK;
+         if cur_block < num_blocks {
+-            let e = self.read_skip_entry(n_off, cur_block);
++            let e = self.read_skip_entry(0, cur_block);
+             if ub_of(e.4, e.5) > theta {
+                 return Ok(SkipPrune::Continue);
+             }
+         }
+         let mut prev_last = 0u32;
+         for idx in 0..num_blocks {
+-            let e = self.read_skip_entry(n_off, idx);
++            let e = self.read_skip_entry(0, idx);
+             let first = if idx == 0 { 0 } else { prev_last + 1 };
+             prev_last = e.0;
+             if first <= cur_doc {
+@@ -919,12 +895,42 @@ impl<'s> PostingsIter<'s> {
+         self.docs.get(i).map(|&d| (d, self.freqs[i]))
+     }
+ 
+-    fn read_skip_entry(&mut self, skip_off: u64, idx: usize) -> (u32, u64, u64, u64, u32, u32) {
+-        let at = skip_off + 4 + (idx * SKIP_ENTRY_LEN) as u64;
+-        self.doc_w
+-            .ensure(at, SKIP_ENTRY_LEN)
++    /// P12：把整张 skip 数组一次读入 `skip_arr`（缓存），返回块数。
++    ///
++    /// 原实现每次 `read_skip_entry` 都在 doc 窗口上 `ensure(at, 36)`：seek 的
++    /// 二分循环反复把窗口在 doc 块区与文件尾部 skip 区之间来回切（fs 下每切
++    /// 一次 = 一次 pread）。缓存后每个迭代器最多一次 skip 区读取。
++    fn ensure_skip_arr(&mut self) -> Result<usize> {
++        if self.skip_arr.is_none() {
++            let n_off = self.meta.skip_start;
++            self.doc_w.ensure(n_off, 4)?;
++            let num = {
++                let hdr = self.doc_w.view(n_off, 4);
++                u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize
++            };
++            let total = 4 + num * SKIP_ENTRY_LEN;
++            self.doc_w.ensure(n_off, total)?;
++            self.skip_arr = Some(self.doc_w.view(n_off, total).to_vec());
++        }
++        let arr = self.skip_arr.as_deref().unwrap_or(&[]);
++        Ok(u32::from_le_bytes([
++            *arr.first().unwrap_or(&0),
++            *arr.get(1).unwrap_or(&0),
++            *arr.get(2).unwrap_or(&0),
++            *arr.get(3).unwrap_or(&0),
++        ]) as usize)
++    }
++
++    fn read_skip_entry(&mut self, _skip_off: u64, idx: usize) -> (u32, u64, u64, u64, u32, u32) {
++        if let Err(_e) = self.ensure_skip_arr() {
++            // 与旧实现一致：越界/损坏由调用侧 expect 兜底
++        }
++        let at = 4 + idx * SKIP_ENTRY_LEN;
++        let v = self
++            .skip_arr
++            .as_deref()
++            .and_then(|a| a.get(at..at + SKIP_ENTRY_LEN))
+             .expect("skip entry in bounds");
+-        let v = self.doc_w.view(at, SKIP_ENTRY_LEN);
+         (
+             u32::from_le_bytes([v[0], v[1], v[2], v[3]]),
+             u64::from_le_bytes(v[4..12].try_into().expect("8 bytes")),
+@@ -935,26 +941,179 @@ impl<'s> PostingsIter<'s> {
+         )
+     }
+ 
+-    /// 当前 doc 的位置序列（须在 advance/seek 之后调用）。
+-    pub fn positions(&self) -> Option<&[u32]> {
++    /// 按需解码当前块的 pos 块（P5：首次 positions() 访问时调用）。
++    ///
++    /// P12：varint 直接解进 `block_pos`（复用缓冲），随后原地按 doc 分段做
++    /// delta 前缀和；省掉 scratch_occ 中转与逐 occurrence push。
++    fn decode_pos_block(&mut self) -> bool {
++        if !self.pos_pending {
++            return true;
++        }
++        let occ_total: usize = self.freqs.iter().map(|&f| f as usize).sum();
++        let off = self.pos_block_off;
++        let pw = self.pos_w.as_mut().expect("pos window");
++        if pw.ensure(off, 2).is_err() {
++            return false;
++        }
++        let occ_avail = (pw.slice_len() - off - 2) as usize;
++        let want = (occ_total * 5 + 8).min(occ_avail);
++        if pw.ensure(off + 2, want).is_err() {
++            return false;
++        }
++        let mut pos = std::mem::take(&mut self.block_pos);
++        pos.clear();
++        pos.resize(occ_total, 0u32);
++        let used;
++        {
++            let data = pw.view(off + 2, want);
++            used = decode_var_u32_slice(data, occ_total, &mut pos);
++        }
++        if used == usize::MAX {
++            self.block_pos = pos;
++            return false;
++        }
++        self.block_pos_start.clear();
++        let mut d = 0usize;
++        for &f in &self.freqs {
++            self.block_pos_start.push(d);
++            let mut prev: u32 = 0; // per-doc restart（与写侧一致）
++            let end = d + f as usize;
++            for slot in pos[d..end].iter_mut() {
++                let p = prev.wrapping_add(*slot);
++                *slot = p;
++                prev = p;
++            }
++            d = end;
++        }
++        self.block_pos = pos;
++        self.pos_pending = false;
++        true
++    }
++
++    /// 按需解码当前块的 pay 块（P5：首次 offsets() 访问时调用）。
++    fn decode_pay_block(&mut self) -> bool {
++        if !self.pay_pending {
++            return true;
++        }
++        let occ_total: usize = self.freqs.iter().map(|&f| f as usize).sum();
++        let off = self.pay_block_off;
++        let pw = self.pay_w.as_mut().expect("pay window");
++        if pw.ensure(off, 2).is_err() {
++            return false;
++        }
++        let occ_avail = (pw.slice_len() - off - 2) as usize;
++        let want = (occ_total * 2 * 5 + 8).min(occ_avail);
++        if pw.ensure(off + 2, want).is_err() {
++            return false;
++        }
++        let mut vals = std::mem::take(&mut self.scratch_occ);
++        vals.clear();
++        vals.resize(occ_total * 2, 0u32);
++        let used;
++        {
++            let data = pw.view(off + 2, want);
++            used = decode_var_u32_slice(data, occ_total * 2, &mut vals);
++        }
++        if used == usize::MAX {
++            self.scratch_occ = vals;
++            return false;
++        }
++        self.block_off.clear();
++        self.block_off_start.clear();
++        let mut v = 0usize;
++        for &f in &self.freqs {
++            self.block_off_start.push(self.block_off.len());
++            let mut prev_end: u32 = 0; // per-doc restart（与写侧一致）
++            for _ in 0..f {
++                let start = prev_end.wrapping_add(vals[v]);
++                let end = start + vals[v + 1];
++                v += 2;
++                self.block_off.push((start, end));
++                prev_end = end;
++            }
++        }
++        self.scratch_occ = vals;
++        self.pay_pending = false;
++        true
++    }
++
++    /// 当前 doc 的位置序列（须在 advance/seek 之后调用；P5 按需解码当前块）。
++    pub fn positions(&mut self) -> Option<&[u32]> {
+         if !self.has_pos {
+             return None;
+         }
+-        Some(&self.block_pos[self.cur_pos_range.0..self.cur_pos_range.1])
++        if self.pos_pending && !self.decode_pos_block() {
++            return None;
++        }
++        let s = self.block_pos_start[self.cur_bi];
++        Some(&self.block_pos[s..s + self.cur_freq as usize])
+     }
+ 
+-    /// 当前 doc 的 offsets 序列。
+-    pub fn offsets(&self) -> Option<&[(u32, u32)]> {
++    /// 当前 doc 的 offsets 序列（P5 按需解码当前块）。
++    pub fn offsets(&mut self) -> Option<&[(u32, u32)]> {
+         if !self.has_off {
+             return None;
+         }
+-        Some(&self.block_off[self.cur_off_range.0..self.cur_off_range.1])
++        if self.pay_pending && !self.decode_pay_block() {
++            return None;
++        }
++        let s = self.block_off_start[self.cur_bi];
++        Some(&self.block_off[s..s + self.cur_freq as usize])
++    }
++
++    /// 同时取当前 doc 的 positions 与 offsets（merge 用：两切片分属不同字段，
++    /// 可同时保持借用）。
++    pub fn positions_and_offsets(&mut self) -> (Option<&[u32]>, Option<&[(u32, u32)]>) {
++        if self.has_pos && self.pos_pending {
++            self.decode_pos_block();
++        }
++        if self.has_off && self.pay_pending {
++            self.decode_pay_block();
++        }
++        let p = if self.has_pos {
++            let s = self.block_pos_start[self.cur_bi];
++            Some(&self.block_pos[s..s + self.cur_freq as usize])
++        } else {
++            None
++        };
++        let o = if self.has_off {
++            let s = self.block_off_start[self.cur_bi];
++            Some(&self.block_off[s..s + self.cur_freq as usize])
++        } else {
++            None
++        };
++        (p, o)
+     }
+ 
+     /// term 元信息。
+     pub fn meta(&self) -> &TermMeta {
+         &self.meta
+     }
++
++    /// P9：当前已解码块的末 doc（无块返回 u32::MAX）。
++    pub fn cur_block_last(&self) -> u32 {
++        self.docs.last().copied().unwrap_or(u32::MAX)
++    }
++
++    /// P9：当前已解码块的块号（无块返回 usize::MAX）。
++    pub fn cur_block_id(&self) -> usize {
++        if self.docs.is_empty() {
++            usize::MAX
++        } else {
++            (self.docs_decoded - self.docs.len()) / DOCS_PER_BLOCK
++        }
++    }
++
++    /// P9：当前块的 `(max_freq, min_len)`（取自 skip 数组；单块 term 返回
++    /// None，调用方用全局上界）。并集 block-max WAND 的块上界来源。
++    pub fn cur_block_meta(&mut self) -> Option<(u32, u32)> {
++        if self.meta.skip_start == 0 || self.docs.is_empty() {
++            return None;
++        }
++        let blk = (self.docs_decoded - self.docs.len()) / DOCS_PER_BLOCK;
++        let e = self.read_skip_entry(self.meta.skip_start, blk);
++        Some((e.4, e.5))
++    }
+ }
+ 
+ impl ByteWindow<'_> {
+diff --git a/crates/scrutari/src/formats/stored.rs b/crates/scrutari/src/formats/stored.rs
+index 2628e02..b5b8cea 100644
+--- a/crates/scrutari/src/formats/stored.rs
++++ b/crates/scrutari/src/formats/stored.rs
+@@ -189,14 +189,23 @@ impl StoredFieldsReader {
+         if blk >= self.block_offsets.len() {
+             return Ok(None);
+         }
+-        let docs = self.load_block(blk)?;
+-        Ok(docs.into_iter().find(|d| d.doc == doc))
++        self.load_block(blk)?;
++        // 只克隆命中的 doc（原实现每次 get 都深拷贝整块 32 个 StoredDoc，
++        // 合并/取 stored 场景放大为 32x 分配）
++        Ok(self
++            .cached_block
++            .as_ref()
++            .expect("block loaded")
++            .1
++            .iter()
++            .find(|d| d.doc == doc)
++            .cloned())
+     }
+ 
+-    fn load_block(&mut self, blk: usize) -> Result<Vec<StoredDoc>> {
+-        if let Some((b, docs)) = &self.cached_block {
++    fn load_block(&mut self, blk: usize) -> Result<()> {
++        if let Some((b, _)) = &self.cached_block {
+             if *b == blk {
+-                return Ok(docs.clone());
++                return Ok(());
+             }
+         }
+         let off = self.block_offsets[blk];
+@@ -216,8 +225,8 @@ impl StoredFieldsReader {
+             .into_iter()
+             .map(|(doc, fields)| StoredDoc { doc, fields })
+             .collect();
+-        self.cached_block = Some((blk, docs.clone()));
+-        Ok(docs)
++        self.cached_block = Some((blk, docs));
++        Ok(())
+     }
+ 
+     fn decode_frames(raw: &[u8]) -> Result<Vec<(u32, StoredFieldValues)>> {
+diff --git a/crates/scrutari/src/formats/terms.rs b/crates/scrutari/src/formats/terms.rs
+index b5856f0..e20a92b 100644
+--- a/crates/scrutari/src/formats/terms.rs
++++ b/crates/scrutari/src/formats/terms.rs
+@@ -199,6 +199,66 @@ pub struct TermEntry {
+     pub meta: TermMeta,
+ }
+ 
++/// P6：零分配遍历已读入的块字节（见 [`TermsReader::read_block_bytes`]）：
++/// 逐 term 回调 `f(term, meta)`，term 复用 `term_buf`（前缀 + 后缀拼装）。
++/// 返回 (field_id, term 数)。
++pub fn visit_block(
++    data: &[u8],
++    term_buf: &mut Vec<u8>,
++    mut f: impl FnMut(&[u8], TermMeta),
++) -> Result<(u32, usize)> {
++    if data.len() < 8 {
++        return Err(ScrutariError::corrupted_msg("term block too short"));
++    }
++    let field_id = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
++    let count = u16::from_le_bytes([data[4], data[5]]) as usize;
++    let prefix_len = u16::from_le_bytes([data[6], data[7]]) as usize;
++    let mut off = 8;
++    let prefix = data
++        .get(off..off + prefix_len)
++        .ok_or_else(|| ScrutariError::corrupted_msg("term block prefix bounds"))?;
++    off += prefix_len;
++    let mut acc = DecodedAnchors::default();
++    for _ in 0..count {
++        let (suffix_len, used) = decode_var_u64(data, off);
++        if used == 0 {
++            return Err(ScrutariError::corrupted_msg("term suffix len"));
++        }
++        off += used;
++        let suffix = data
++            .get(off..off + suffix_len as usize)
++            .ok_or_else(|| ScrutariError::corrupted_msg("term suffix bounds"))?;
++        off += suffix_len as usize;
++        term_buf.clear();
++        term_buf.extend_from_slice(prefix);
++        term_buf.extend_from_slice(suffix);
++        let (docs_count, u1) = decode_var_u64(data, off);
++        let (freq_minus, u2) = decode_var_u64(data, off + u1);
++        let (d_doc, u3) = decode_var_u64(data, off + u1 + u2);
++        let (d_pos, u4) = decode_var_u64(data, off + u1 + u2 + u3);
++        let (d_pay, u5) = decode_var_u64(data, off + u1 + u2 + u3 + u4);
++        let (d_skip_z, u6) = decode_var_u64(data, off + u1 + u2 + u3 + u4 + u5);
++        if u6 == 0 {
++            return Err(ScrutariError::corrupted_msg("term meta truncated"));
++        }
++        off += u1 + u2 + u3 + u4 + u5 + u6;
++        acc.skip_start += crate::common::varint::zigzag_decode(d_skip_z);
++        let meta = TermMeta {
++            docs_count: docs_count as u32,
++            freq_sum: freq_minus + docs_count,
++            doc_start: acc.doc_start + d_doc,
++            pos_start: acc.pos_start + d_pos,
++            pay_start: acc.pay_start + d_pay,
++            skip_start: acc.skip_start as u64,
++        };
++        acc.doc_start += d_doc;
++        acc.pos_start += d_pos;
++        acc.pay_start += d_pay;
++        f(term_buf, meta);
++    }
++    Ok((field_id, count))
++}
++
+ impl TermsReader {
+     /// 从文件切片打开（校验头尾后解析块索引）。
+     pub fn open(slice: &FileSlice, verify: bool) -> Result<Self> {
+@@ -234,6 +294,13 @@ impl TermsReader {
+ 
+     /// 读取并解码一个块（全部 term）。
+     pub fn block(&self, block_idx: usize) -> Result<(u32, Vec<TermEntry>)> {
++        let mut data = Vec::new();
++        self.read_block_bytes(block_idx, &mut data)?;
++        Self::decode_block(&data)
++    }
++
++    /// P6：把块原始字节读入复用缓冲（零分配；配合 [`visit_block`] 零 per-term 分配）。
++    pub fn read_block_bytes(&self, block_idx: usize, buf: &mut Vec<u8>) -> Result<()> {
+         let off = *self.block_offsets.get(block_idx).ok_or_else(|| {
+             ScrutariError::CorruptedMsg(format!("term block {block_idx} out of range"))
+         })?;
+@@ -242,9 +309,10 @@ impl TermsReader {
+             .get(block_idx + 1)
+             .copied()
+             .unwrap_or(self.slice.len());
+-        let mut data = vec![0u8; (end - off) as usize];
+-        self.slice.read_at(off, &mut data)?;
+-        Self::decode_block(&data)
++        buf.clear();
++        buf.resize((end - off) as usize, 0);
++        self.slice.read_at(off, buf)?;
++        Ok(())
+     }
+ 
+     /// 块总数。
+diff --git a/crates/scrutari/src/index/index_writer.rs b/crates/scrutari/src/index/index_writer.rs
+index 2df1a2f..e578958 100644
+--- a/crates/scrutari/src/index/index_writer.rs
++++ b/crates/scrutari/src/index/index_writer.rs
+@@ -21,6 +21,7 @@ use crate::error::{Result, ScrutariError};
+ use crate::formats::meta::{FieldMeta, SegmentMeta};
+ use crate::formats::{write_footer, write_header, FileKind};
+ use crate::index::index_meta::{read_index_meta, write_index_meta, IndexMeta, SegmentEntry};
++use crate::index::merge::MergePolicy;
+ use crate::index::segment_writer::SegmentWriter;
+ use crate::index::FieldFeatures;
+ use parking_lot::{Mutex, RwLock};
+@@ -36,6 +37,8 @@ pub struct IndexOptions {
+     pub segment_docs_max: usize,
+     /// 读路径 checksum 校验（writer 内部 reader 默认关闭以提速）。
+     pub verify_checksums: bool,
++    /// P8：提交后自动合并策略（None = 关闭，保持原语义）。
++    pub auto_merge: Option<crate::index::merge::AutoMergePolicy>,
+ }
+ 
+ impl Default for IndexOptions {
+@@ -43,6 +46,7 @@ impl Default for IndexOptions {
+         IndexOptions {
+             segment_docs_max: 100_000,
+             verify_checksums: false,
++            auto_merge: None,
+         }
+     }
+ }
+@@ -133,6 +137,18 @@ struct IndexWriterInner {
+     seg_counter: AtomicU64,
+     /// 提交代。
+     generation: AtomicU64,
++    /// P14：后台 auto-merge 线程句柄（最多 1 个在跑）。
++    bg_merge: Mutex<Option<std::thread::JoinHandle<()>>>,
++}
++
++impl Drop for IndexWriterInner {
++    fn drop(&mut self) {
++        if let Some(h) = self.bg_merge.lock().take() {
++            if h.thread().id() != std::thread::current().id() {
++                let _ = h.join();
++            }
++        }
++    }
+ }
+ 
+ /// 索引写入器（单实例）。
+@@ -166,6 +182,7 @@ impl IndexWriter {
+                 meta_guards: Mutex::new(Vec::new()),
+                 seg_counter: AtomicU64::new(seg_counter),
+                 generation: AtomicU64::new(generation),
++                bg_merge: Mutex::new(None),
+             }),
+         };
+         Ok(writer)
+@@ -317,9 +334,176 @@ impl IndexWriter {
+         let cleaner = crate::directory::cleaner::DirectoryCleaner::new(Arc::clone(&inner.refs));
+         cleaner.clean(inner.dir.as_ref())?;
+ 
++        // 8. P8：自动段合并（若配置）：超过段数阈值 → 合并最小批段
++        //    （与手动 consolidate 同一路径；每轮段数至少 -1，循环至阈值内）
++        if let Some(policy) = inner.options.auto_merge.clone() {
++            if policy.background {
++                // P14：后台异步合并（不阻塞 commit 返回；不改变本次 generation）
++                self.spawn_bg_merge(policy);
++            } else {
++                let mut merged_gen = None;
++                while let Some(gen2) = self.consolidate_locked(&policy)? {
++                    merged_gen = Some(gen2);
++                }
++                if let Some(gen2) = merged_gen {
++                    return Ok(gen2);
++                }
++            }
++        }
++
+         Ok(generation)
+     }
+ 
++    /// P14：触发后台合并线程（已有任务未结束则跳过；最多 1 个在跑）。
++    fn spawn_bg_merge(&self, policy: crate::index::merge::AutoMergePolicy) {
++        let mut slot = self.inner.bg_merge.lock();
++        if let Some(h) = slot.as_ref() {
++            if !h.is_finished() {
++                return;
++            }
++        }
++        if let Some(old) = slot.take() {
++            let _ = old.join();
++        }
++        let inner = Arc::clone(&self.inner);
++        *slot = Some(std::thread::spawn(move || {
++            let w = IndexWriter { inner };
++            loop {
++                match w.bg_merge_once(&policy) {
++                    Ok(true) => continue,
++                    Ok(false) => break,
++                    // 后台合并失败不打断写侧（下次 commit 再触发）
++                    Err(_e) => break,
++                }
++            }
++        }));
++    }
++
++    /// P14：等待后台 auto-merge 完成（同步点；无后台任务立即返回）。
++    pub fn wait_background_merge(&self) {
++        loop {
++            let h = self.inner.bg_merge.lock().take();
++            match h {
++                Some(h) => {
++                    let _ = h.join();
++                }
++                None => break,
++            }
++        }
++    }
++
++    /// P14：后台合并一轮。
++    ///
++    /// 合并（源段读取 + merge_segments 写新段）在 commit_lock 之外执行，
++    /// 不阻塞写提交；安装阶段重新加锁并校验选中段 version 未被并发 commit
++    /// 修改，冲突则丢弃新段文件（cleaner 清理），下一轮 commit 再触发。
++    /// 合并期间持源段文件守卫，防止并发 commit 的 cleaner 删除旧版本文件。
++    fn bg_merge_once(&self, policy: &crate::index::merge::AutoMergePolicy) -> Result<bool> {
++        use crate::directory::cleaner::DirectoryCleaner;
++        let inner = &self.inner;
++        // 1) 锁内选段快照 + 建文件守卫
++        let (picked, current, fields, guards) = {
++            let _g = inner.commit_lock.lock();
++            let current = inner.last_meta.read().clone();
++            let picked = policy.pick(&current.segments);
++            if picked.len() < 2 {
++                return Ok(false);
++            }
++            let fields = inner.fields.read().clone();
++            let cleaner = DirectoryCleaner::new(Arc::clone(&inner.refs));
++            let mut guards = Vec::new();
++            for name in &picked {
++                if let Some(entry) = current.segments.iter().find(|s| &s.name == name) {
++                    for f in &entry.files {
++                        guards.push(cleaner.guard(f.clone()));
++                    }
++                    guards.push(cleaner.guard(format!("{}.meta.json", entry.name)));
++                }
++            }
++            (picked, current, fields, guards)
++        };
++        // 2) 无锁合并（源段 reader 打开 + merge_segments 写新段文件）
++        let mut sources = Vec::with_capacity(picked.len());
++        for name in &picked {
++            let entry = current
++                .segments
++                .iter()
++                .find(|s| &s.name == name)
++                .ok_or_else(|| ScrutariError::corrupted_msg("bg merge: picked missing"))?;
++            let smeta = crate::formats::meta::SegmentMeta {
++                name: entry.name.clone(),
++                doc_count: entry.doc_count,
++                live_doc_count: entry.live_doc_count,
++                version: entry.version,
++                files: entry.files.clone(),
++                fields: fields.clone(),
++            };
++            sources.push(crate::index::segment_reader::SegmentReader::open(
++                inner.dir.as_ref(),
++                smeta,
++                inner.options.verify_checksums,
++            )?);
++        }
++        let name = self.next_seg_name();
++        let (mut entry, _doc_ticks) =
++            crate::index::merge::merge_segments(inner.dir.as_ref(), &name, &fields, &sources)?;
++        entry.byte_size = crate::index::merge::segment_byte_size(inner.dir.as_ref(), &name)?;
++        // 源段文件不再读取，释放守卫（安装清理旧段时不再被误保护）
++        drop(guards);
++        // 3) 锁内校验 + 安装
++        let installed = {
++            let _g = inner.commit_lock.lock();
++            let latest = inner.last_meta.read().clone();
++            let unchanged = picked.iter().all(|pn| {
++                let old = current.segments.iter().find(|s| &s.name == pn);
++                let now = latest.segments.iter().find(|s| &s.name == pn);
++                match (old, now) {
++                    (Some(a), Some(b)) => a.version == b.version && a.doc_count == b.doc_count,
++                    _ => false,
++                }
++            });
++            if !unchanged {
++                // 并发变更：丢弃新段（cleaner 清理未引用文件）
++                let cleaner = DirectoryCleaner::new(Arc::clone(&inner.refs));
++                let _ = cleaner.clean(inner.dir.as_ref());
++                false
++            } else {
++                let mut segments: Vec<SegmentEntry> = latest
++                    .segments
++                    .iter()
++                    .filter(|s| !picked.contains(&s.name))
++                    .cloned()
++                    .collect();
++                segments.push(entry);
++                let generation = inner.generation.load(Ordering::Relaxed) + 1;
++                let meta = IndexMeta {
++                    generation,
++                    segment_counter: inner.seg_counter.load(Ordering::Relaxed),
++                    fields: fields.clone(),
++                    segments,
++                };
++                write_index_meta(inner.dir.as_ref(), &meta)?;
++                *inner.last_meta.write() = meta;
++                inner.generation.store(generation, Ordering::Relaxed);
++                {
++                    let mut gs = inner.meta_guards.lock();
++                    gs.clear();
++                    let cleaner = DirectoryCleaner::new(Arc::clone(&inner.refs));
++                    for seg in &inner.last_meta.read().segments {
++                        for f in &seg.files {
++                            gs.push(cleaner.guard(f.clone()));
++                        }
++                        gs.push(cleaner.guard(format!("{}.meta.json", seg.name)));
++                    }
++                }
++                let cleaner = DirectoryCleaner::new(Arc::clone(&inner.refs));
++                cleaner.clean(inner.dir.as_ref())?;
++                true
++            }
++        };
++        Ok(installed)
++    }
++
+     /// 下一个段名。
+     fn next_seg_name(&self) -> String {
+         let n = self.inner.seg_counter.fetch_add(1, Ordering::Relaxed);
+@@ -336,9 +520,17 @@ impl IndexWriter {
+     pub fn consolidate(
+         &self,
+         policy: &dyn crate::index::merge::MergePolicy,
++    ) -> Result<Option<u64>> {
++        let _commit = self.inner.commit_lock.lock();
++        self.consolidate_locked(policy)
++    }
++
++    /// 合并段（调用方已持有 commit_lock）。
++    fn consolidate_locked(
++        &self,
++        policy: &dyn crate::index::merge::MergePolicy,
+     ) -> Result<Option<u64>> {
+         let inner = &self.inner;
+-        let _commit = inner.commit_lock.lock();
+         let fields = inner.fields.read().clone();
+         let current = inner.last_meta.read().clone();
+ 
+diff --git a/crates/scrutari/src/index/merge.rs b/crates/scrutari/src/index/merge.rs
+index 90e18e9..462e38d 100644
+--- a/crates/scrutari/src/index/merge.rs
++++ b/crates/scrutari/src/index/merge.rs
+@@ -8,13 +8,12 @@
+ use crate::common::bitmap::DocsMask;
+ use crate::directory::Directory;
+ use crate::error::Result;
+-use crate::formats::fastfield::FFType;
++use crate::formats::fastfield::{iter_values, FFType, FFValue};
+ use crate::formats::meta::FieldMeta;
+ use crate::index::index_meta::SegmentEntry;
+ use crate::index::segment_reader::SegmentReader;
+ use crate::index::segment_writer::SegmentWriter;
+ use crate::index::{FieldFeatures, PostingBuf};
+-use std::collections::BTreeMap;
+ use std::path::Path;
+ 
+ /// 合并策略：从当前段集合选择待合并段。
+@@ -95,6 +94,56 @@ impl MergePolicy for SizePolicy {
+     }
+ }
+ 
++/// P8：写侧自动合并策略（commit 尾部触发，与手动 consolidate 同一执行路径）。
++///
++/// 触发：段数 > `max_segments`；每次选取 live 最少的一批段（≤
++/// `max_merge_segments` 段、总 live ≤ `max_merge_docs`、至少 2 段）合并为 1 段。
++/// 段数被压在 `max_segments` 附近，查询的 per-segment 固定开销不再随 commit
++/// 次数线性放大；代价是同步写放大（merge 吞吐低于写吞吐，生产建议移后台线程）。
++#[derive(Debug, Clone)]
++pub struct AutoMergePolicy {
++    /// 段数超过该值触发合并。
++    pub max_segments: usize,
++    /// 单次合并最多纳入的段数。
++    pub max_merge_segments: usize,
++    /// 单次合并纳入的段 live doc 总数上限。
++    pub max_merge_docs: u32,
++    /// P14：true = commit 仅触发后台合并线程（合并期间不阻塞后续写入 /
++    /// 提交；段数在后台被压回阈值内，可用 `wait_background_merge` 同步等待）；
++    /// false = 同步合并（原语义，commit 返回前完成）。
++    pub background: bool,
++}
++
++impl MergePolicy for AutoMergePolicy {
++    fn pick(&self, segments: &[SegmentEntry]) -> Vec<String> {
++        if segments.len() <= self.max_segments {
++            return Vec::new();
++        }
++        let max_k = self.max_merge_segments.max(2);
++        let mut sorted: Vec<&SegmentEntry> = segments.iter().collect();
++        sorted.sort_by_key(|s| s.live_doc_count);
++        let mut picked: Vec<String> = Vec::new();
++        let mut docs_sum: u64 = 0;
++        for s in sorted {
++            if picked.len() >= max_k {
++                break;
++            }
++            if !picked.is_empty()
++                && docs_sum + s.live_doc_count as u64 > self.max_merge_docs as u64
++            {
++                break;
++            }
++            docs_sum += s.live_doc_count as u64;
++            picked.push(s.name.clone());
++        }
++        if picked.len() >= 2 {
++            picked
++        } else {
++            Vec::new()
++        }
++    }
++}
++
+ /// 由全局字段注册表重建 FieldFeatures（合并写入端字段注册用）。
+ fn features_of(f: &FieldMeta) -> FieldFeatures {
+     FieldFeatures {
+@@ -106,6 +155,33 @@ fn features_of(f: &FieldMeta) -> FieldFeatures {
+     }
+ }
+ 
++/// P10：k 路归并堆项（反转序 → 最小堆：term 升序，同 term 按源序号）。
++struct Head {
++    term: Vec<u8>,
++    meta: crate::formats::terms::TermMeta,
++    si: usize,
++}
++
++impl PartialEq for Head {
++    fn eq(&self, other: &Self) -> bool {
++        self.term == other.term && self.si == other.si
++    }
++}
++impl Eq for Head {}
++impl PartialOrd for Head {
++    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
++        Some(self.cmp(other))
++    }
++}
++impl Ord for Head {
++    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
++        other
++            .term
++            .cmp(&self.term)
++            .then_with(|| other.si.cmp(&self.si))
++    }
++}
++
+ /// 合并多源段为单个新段。
+ ///
+ /// 返回 (新段 SegmentEntry, 新段 per-doc ticks)。合并段无 docs_mask
+@@ -116,6 +192,8 @@ pub fn merge_segments(
+     fields: &[FieldMeta],
+     sources: &[SegmentReader],
+ ) -> Result<(SegmentEntry, Vec<u64>)> {
++    let timing = std::env::var("SCRUTARI_MERGE_TIMING").is_ok();
++    let t_start = std::time::Instant::now();
+     // ---- 1. doc id 重映射（过滤被删；跨源连续）----
+     // maps[si][old_doc] = Some(new_doc) / None（被删）
+     // live_origins[new_doc] = (si, old_doc)（O(1) 反查）
+@@ -169,81 +247,161 @@ pub fn merge_segments(
+         if fid >= fields.len() {
+             continue;
+         }
+-        // 收集跨段 term → [(源段序, TermMeta)]
+-        let mut term_map: BTreeMap<Vec<u8>, Vec<(usize, crate::formats::terms::TermMeta)>> =
+-            BTreeMap::new();
+-        for (si, seg) in sources.iter().enumerate() {
+-            let mut it = seg.terms_iter(f.id)?;
+-            while let Some(e) = it.next_entry()? {
+-                term_map.entry(e.term).or_default().push((si, e.meta));
++        let mut iters = Vec::with_capacity(sources.len());
++        for seg in sources.iter() {
++            iters.push(seg.terms_iter(f.id)?);
++        }
++        let mut heads: std::collections::BinaryHeap<Head> =
++            std::collections::BinaryHeap::with_capacity(iters.len());
++        for (si, it) in iters.iter_mut().enumerate() {
++            if let Some(e) = it.next_entry()? {
++                heads.push(Head {
++                    term: e.term,
++                    meta: e.meta,
++                    si,
++                });
+             }
+         }
++        let mut group: Vec<Head> = Vec::with_capacity(8);
+         let mut total_term_freq: u64 = 0;
+         let has_pos = f.pos || f.offsets;
+         let has_off = f.offsets;
+-        for (term, srcs) in term_map {
+-            let mut pb = PostingBuf::default();
+-            for (si, tm) in srcs {
++        let t_field = std::time::Instant::now();
++        let mut out_terms: u64 = 0;
++        while let Some(first) = heads.pop() {
++            // P10：k 路最小堆归并 + 堆顶 term 直接 move 作输出键（免 clone）；
++            // 同 term 多源并联（pop 至堆顶 term 不同为止）
++            let term = first.term;
++            let first_si = first.si;
++            let first_meta = first.meta;
++            group.clear();
++            let mut sum_docs = first_meta.docs_count as usize;
++            let mut sum_freq = first_meta.freq_sum as usize;
++            while let Some(h) = heads.peek() {
++                if h.term.as_slice() != term.as_slice() {
++                    break;
++                }
++                let h = heads.pop().expect("peeked");
++                sum_docs += h.meta.docs_count as usize;
++                sum_freq += h.meta.freq_sum as usize;
++                group.push(h);
++            }
++            // P10：按 Σdocs_count/Σfreq_sum 预分配（大 term 免倍增拷贝）
++            let mut pb = PostingBuf::with_capacity(sum_docs, sum_freq, has_pos, has_off);
++            for j in 0..=group.len() {
++                let (si, tm) = if j == 0 {
++                    (first_si, first_meta)
++                } else {
++                    (group[j - 1].si, group[j - 1].meta)
++                };
+                 let seg = &sources[si];
+                 let mut it = seg.postings(f.id, &tm)?;
+                 while let Some((doc, freq)) = it.advance() {
+                     let Some(nd) = maps[si][doc as usize] else {
+                         continue; // 已删 doc 丢弃
+                     };
+-                    let positions: &[u32] = if has_pos {
+-                        it.positions().unwrap_or(&[])
+-                    } else {
+-                        &[]
+-                    };
+-                    let offsets: &[(u32, u32)] = if has_off {
+-                        it.offsets().unwrap_or(&[])
++                    let (positions, offsets) = if has_pos || has_off {
++                        it.positions_and_offsets()
+                     } else {
+-                        &[]
++                        (None, None)
+                     };
+-                    pb.merge_doc(nd, freq, positions, offsets);
++                    pb.merge_doc(
++                        nd,
++                        freq,
++                        positions.unwrap_or(&[]),
++                        offsets.unwrap_or(&[]),
++                    );
+                     total_term_freq += freq as u64;
+                     field_docs[fid].insert(nd);
+                 }
++                if let Some(e) = iters[si].next_entry()? {
++                    heads.push(Head {
++                        term: e.term,
++                        meta: e.meta,
++                        si,
++                    });
++                }
+             }
+             if pb.docs.is_empty() {
+                 continue;
+             }
+             writer.fields[fid].terms.insert(term, pb);
++            out_terms += 1;
++        }
++        if timing {
++            eprintln!(
++                "[merge] field {} ({}) postings {:.2}s terms {}",
++                fid,
++                f.name,
++                t_field.elapsed().as_secs_f64(),
++                out_terms
++            );
+         }
+         writer.fields[fid].docs_with_field = field_docs[fid].len() as u32;
+         writer.fields[fid].total_term_freq = total_term_freq;
+     }
+ 
+     // ---- 4. 逐 doc 重写 stored/norms/fastfield（新 doc 顺序 = 合并序）----
++    // P8：stored 每 doc 只解码一次（原实现放在 per-field 循环内 → fields² 次）；
++    // fastfield 列在进入 doc 循环前整列顺序解包缓存（原 per-doc col.get 每次
++    // 重解 1024 值块 + 读盘 → 100k/50 段场景 33s 的主因）。
++    let t_postings = t_start.elapsed();
+     let mut doc_ticks: Vec<u64> = Vec::with_capacity(total_live as usize);
++    let norm_fids: Vec<u32> = fields.iter().filter(|f| f.norms).map(|f| f.id).collect();
++    let ff_fids: Vec<u32> = fields
++        .iter()
++        .filter(|f| f.ff_type.is_some())
++        .map(|f| f.id)
++        .collect();
++    let stored_fids: Vec<u16> = fields.iter().map(|f| f.id as u16).collect();
++    let mut ff_vals: Vec<Vec<Option<Vec<FFValue>>>> = Vec::with_capacity(ff_fids.len());
++    for &fid in &ff_fids {
++        let mut per_src: Vec<Option<Vec<FFValue>>> = Vec::with_capacity(sources.len());
++        for seg in sources.iter() {
++            per_src.push(match seg.fastfield(fid) {
++                Some(col) => Some(iter_values(col)?),
++                None => None,
++            });
++        }
++        ff_vals.push(per_src);
++    }
+     for nd in 0..total_live {
+         // O(1) 反查 (si, old_doc)
+         let (si, old_doc) = live_origins[nd as usize];
+         let seg = &sources[si];
+         writer.start_doc();
+-        for f in fields {
+-            // norms
+-            if f.norms {
+-                let n = seg.norm(f.id, old_doc)?.unwrap_or(0);
+-                writer.set_norm(f.id, n)?;
+-            }
+-            // stored
+-            if let Some(sd) = seg.stored(old_doc)? {
+-                for g in fields {
+-                    if let Some(v) = sd.get(g.id as u16) {
+-                        writer.add_stored(g.id as u16, v);
+-                    }
++        // norms
++        for &fid in &norm_fids {
++            let n = seg.norm(fid, old_doc)?.unwrap_or(0);
++            writer.set_norm(fid, n)?;
++        }
++        // stored（每 doc 一次解码；字段值只保留源段实际存在的）
++        if let Some(sd) = seg.stored(old_doc)? {
++            for &g in &stored_fids {
++                if let Some(v) = sd.get(g) {
++                    writer.add_stored(g, v);
+                 }
+             }
+-            // fastfield：仅显式设置过的 doc 走 add_value（重建 existence）；
+-            // 未设置 doc = 稠密零值（add_value 跳过 → 默认零，与源列一致）
+-            if f.ff_type.is_some() {
+-                if let (Some(col), Some(ex)) = (seg.fastfield(f.id), seg.field_exists_docs(f.id)) {
+-                    if ex.contains(old_doc) {
+-                        let v = col.get(old_doc)?;
+-                        writer.add_value(f.id, v)?;
+-                    }
+-                }
++        }
++        // fastfield：仅显式设置过的 doc 走 add_value（重建 existence）；
++        // 未设置 doc = 稠密零值（add_value 跳过 → 默认零，与源列一致）
++        for (k, &fid) in ff_fids.iter().enumerate() {
++            let Some(Some(vals)) = ff_vals[k].get(si) else {
++                continue;
++            };
++            if seg
++                .field_exists_docs(fid)
++                .is_some_and(|ex| ex.contains(old_doc))
++            {
++                let v = vals
++                    .get(old_doc as usize)
++                    .copied()
++                    .unwrap_or_else(|| {
++                        seg.fastfield(fid)
++                            .map(|c| c.ff_type().zero())
++                            .unwrap_or(FFValue::U32(0))
++                    });
++                writer.add_value(fid, v)?;
+             }
+         }
+         // tick 保留源值（删除查询按 tick 遮蔽的语义跨合并保持）
+@@ -252,6 +410,7 @@ pub fn merge_segments(
+     }
+ 
+     // ---- 5. flush + ticks + meta.json ----
++    let t_docs = t_start.elapsed();
+     let mut meta = writer.finish(dir)?;
+     let ticks_name = format!("{name}.ticks");
+     let mut out = Vec::with_capacity(24 + doc_ticks.len() * 8);
+@@ -275,6 +434,17 @@ pub fn merge_segments(
+         files: meta.files,
+         byte_size: 0, // consolidate 侧重算
+     };
++    if timing {
++        eprintln!(
++            "[merge] docs={} sources={} step1-3_postings={:.3}s step4_docs={:.3}s step5_finish={:.3}s total={:.3}s",
++            total_live,
++            sources.len(),
++            t_postings.as_secs_f64(),
++            (t_docs - t_postings).as_secs_f64(),
++            (t_start.elapsed() - t_docs).as_secs_f64(),
++            t_start.elapsed().as_secs_f64()
++        );
++    }
+     Ok((entry, doc_ticks))
+ }
+ 
+diff --git a/crates/scrutari/src/index/mod.rs b/crates/scrutari/src/index/mod.rs
+index 61c4b86..551a6f6 100644
+--- a/crates/scrutari/src/index/mod.rs
++++ b/crates/scrutari/src/index/mod.rs
+@@ -12,6 +12,81 @@ pub use index_writer::{IndexOptions, IndexWriter, WriterBatch};
+ 
+ use std::collections::HashMap;
+ 
++/// P7：写路径字节 hasher（FxHash 变体，不用 SipHash）。
++///
++/// perf：`FieldBuf::terms` 的 SipHash(Vec<u8>) 占 EN 写路径 ~7%；
++/// 词表键均为内部短字节串，无需抗碰撞密码学强度。
++#[derive(Default, Clone, Copy)]
++pub struct FxHashBuild;
++
++/// FxHash 状态（8B 分块乘加）。
++#[derive(Default)]
++pub struct FxHasher {
++    hash: u64,
++}
++
++const FX_K: u64 = 0x517cc1b727220a95;
++
++impl FxHasher {
++    #[inline]
++    fn add(&mut self, v: u64) {
++        self.hash = (self.hash.rotate_left(5) ^ v).wrapping_mul(FX_K);
++    }
++}
++
++impl std::hash::Hasher for FxHasher {
++    #[inline]
++    fn write(&mut self, mut bytes: &[u8]) {
++        while bytes.len() >= 8 {
++            let v = u64::from_le_bytes(bytes[..8].try_into().expect("8 bytes"));
++            self.add(v);
++            bytes = &bytes[8..];
++        }
++        if bytes.len() >= 4 {
++            let v = u32::from_le_bytes(bytes[..4].try_into().expect("4 bytes")) as u64;
++            self.add(v);
++            bytes = &bytes[4..];
++        }
++        for &b in bytes {
++            self.add(b as u64);
++        }
++    }
++
++    #[inline]
++    fn write_u8(&mut self, i: u8) {
++        self.add(i as u64);
++    }
++
++    #[inline]
++    fn write_u32(&mut self, i: u32) {
++        self.add(i as u64);
++    }
++
++    #[inline]
++    fn write_u64(&mut self, i: u64) {
++        self.add(i);
++    }
++
++    #[inline]
++    fn write_usize(&mut self, i: usize) {
++        self.add(i as u64);
++    }
++
++    #[inline]
++    fn finish(&self) -> u64 {
++        self.hash
++    }
++}
++
++impl std::hash::BuildHasher for FxHashBuild {
++    type Hasher = FxHasher;
++
++    #[inline]
++    fn build_hasher(&self) -> FxHasher {
++        FxHasher::default()
++    }
++}
++
+ /// 单字段索引特征（对齐 iresearch IndexFeatures）。
+ #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+ pub struct FieldFeatures {
+@@ -90,6 +165,37 @@ impl PostingBuf {
+         Self::default()
+     }
+ 
++    /// P10：按预估规模预分配（合并路径由各源 term 的 docs_count/freq_sum
++    /// 求和得到；避免大 term（body "the": 1M docs × 位置/偏移）反复倍增拷贝，
++    /// 同时无 pos/offsets 特征的字段不为空 Vec 分配）。
++    pub fn with_capacity(docs: usize, freq_sum: usize, has_pos: bool, has_off: bool) -> Self {
++        PostingBuf {
++            docs: Vec::with_capacity(docs),
++            freqs: Vec::with_capacity(docs),
++            pos_flat: if has_pos {
++                Vec::with_capacity(freq_sum)
++            } else {
++                Vec::new()
++            },
++            pos_bounds: if has_pos {
++                Vec::with_capacity(docs)
++            } else {
++                Vec::new()
++            },
++            off_flat: if has_off {
++                Vec::with_capacity(freq_sum)
++            } else {
++                Vec::new()
++            },
++            off_bounds: if has_off {
++                Vec::with_capacity(docs)
++            } else {
++                Vec::new()
++            },
++            last_doc: u32::MAX,
++        }
++    }
++
+     /// 为当前 doc 追加一次出现。
+     ///
+     /// `position`/`offsets` 按字段特征裁剪存储（None = 不记录）。
+@@ -97,8 +203,13 @@ impl PostingBuf {
+         if self.last_doc != doc {
+             self.docs.push(doc);
+             self.freqs.push(0);
+-            self.pos_bounds.push(self.pos_flat.len() as u32);
+-            self.off_bounds.push(self.off_flat.len() as u32);
++            // P7：按特征惰性分配 bounds（无 pos/offsets 字段不再每 term 分配空 Vec）
++            if position.is_some() {
++                self.pos_bounds.push(self.pos_flat.len() as u32);
++            }
++            if offsets.is_some() {
++                self.off_bounds.push(self.off_flat.len() as u32);
++            }
+             self.last_doc = doc;
+         }
+         *self.freqs.last_mut().expect("doc just pushed") += 1;
+@@ -127,8 +238,12 @@ impl PostingBuf {
+         if self.last_doc != doc {
+             self.docs.push(doc);
+             self.freqs.push(freq);
+-            self.pos_bounds.push(self.pos_flat.len() as u32);
+-            self.off_bounds.push(self.off_flat.len() as u32);
++            if !positions.is_empty() {
++                self.pos_bounds.push(self.pos_flat.len() as u32);
++            }
++            if !offsets.is_empty() {
++                self.off_bounds.push(self.off_flat.len() as u32);
++            }
+             self.last_doc = doc;
+         }
+         self.pos_flat.extend_from_slice(positions);
+@@ -137,10 +252,11 @@ impl PostingBuf {
+ }
+ 
+ /// 单字段内存 invert 缓冲。
+-#[derive(Debug, Default)]
++#[derive(Debug)]
+ pub struct FieldBuf {
+     /// term → postings。flush 时排序。
+-    pub terms: HashMap<Vec<u8>, PostingBuf>,
++    /// P7：FxHash（替代 SipHash）+ 命中路径零分配（见 [`FieldBuf::add_token`]）。
++    pub terms: HashMap<Vec<u8>, PostingBuf, FxHashBuild>,
+     /// norms（每 doc 1 字节）。
+     pub norms: Vec<u8>,
+     /// 特征。
+@@ -157,11 +273,26 @@ pub struct FieldBuf {
+     last_counted_doc: u32,
+ }
+ 
++impl Default for FieldBuf {
++    fn default() -> Self {
++        FieldBuf {
++            terms: HashMap::with_hasher(FxHashBuild),
++            norms: Vec::new(),
++            features: FieldFeatures::default(),
++            values: Vec::new(),
++            ff_exists: roaring::RoaringBitmap::new(),
++            docs_with_field: 0,
++            total_term_freq: 0,
++            last_counted_doc: u32::MAX,
++        }
++    }
++}
++
+ impl FieldBuf {
+     /// 新建带特征的字段缓冲。
+     pub fn new(features: FieldFeatures) -> Self {
+         FieldBuf {
+-            terms: HashMap::new(),
++            terms: HashMap::with_hasher(FxHashBuild),
+             norms: Vec::new(),
+             features,
+             values: Vec::new(),
+@@ -181,7 +312,12 @@ impl FieldBuf {
+             self.last_counted_doc = doc;
+         }
+         self.total_term_freq += 1;
+-        let buf = self.terms.entry(term.to_vec()).or_default();
++        // P7：先按 &[u8] 查（Borrow<[u8]>），命中零分配；仅新 term 才 to_vec。
++        // 原实现 entry(term.to_vec()) 每 token 一次堆分配（perf：malloc ~22%）。
++        let buf = match self.terms.get_mut(term) {
++            Some(b) => b,
++            None => self.terms.entry(term.to_vec()).or_default(),
++        };
+         let position = if with_pos { Some(token.position) } else { None };
+         let offsets = if need_off {
+             Some((token.start, token.end))
+diff --git a/crates/scrutari/src/index/segment_reader.rs b/crates/scrutari/src/index/segment_reader.rs
+index 8adec73..abf3d7c 100644
+--- a/crates/scrutari/src/index/segment_reader.rs
++++ b/crates/scrutari/src/index/segment_reader.rs
+@@ -7,6 +7,51 @@ use fst::IntoStreamer;
+ /// fst::map::Stream → std Iterator 适配器（key 拷贝为 owned）。
+ struct FstStreamAdapter<'m>(fst::map::Stream<'m, fst::automaton::AlwaysMatch>);
+ 
++/// 跳过 4 字节 field_id 前缀后再把字节喂给查询自动机（fst 流式求交用）。
++struct FieldPrefixedAutomaton<'a, A: fst::Automaton> {
++    prefix: &'a [u8],
++    aut: &'a A,
++}
++
++impl<A: fst::Automaton> fst::Automaton for FieldPrefixedAutomaton<'_, A>
++where
++    A::State: Clone,
++{
++    type State = Option<(usize, A::State)>;
++
++    fn start(&self) -> Self::State {
++        Some((0, fst::Automaton::start(self.aut)))
++    }
++
++    fn is_match(&self, st: &Self::State) -> bool {
++        match st {
++            Some((i, s)) => *i == self.prefix.len() && fst::Automaton::is_match(self.aut, s),
++            None => false,
++        }
++    }
++
++    fn can_match(&self, st: &Self::State) -> bool {
++        match st {
++            Some((i, _)) if *i < self.prefix.len() => true,
++            Some((_, s)) => fst::Automaton::can_match(self.aut, s),
++            None => false,
++        }
++    }
++
++    fn accept(&self, st: &Self::State, byte: u8) -> Self::State {
++        let (i, s) = st.as_ref()?;
++        if *i < self.prefix.len() {
++            if self.prefix[*i] == byte {
++                Some((*i + 1, s.clone()))
++            } else {
++                None
++            }
++        } else {
++            Some((*i, fst::Automaton::accept(self.aut, s, byte)))
++        }
++    }
++}
++
+ impl<'m> Iterator for FstStreamAdapter<'m> {
+     type Item = (Vec<u8>, u64);
+ 
+@@ -22,6 +67,58 @@ use crate::formats::stored::{StoredDoc, StoredFieldsReader};
+ use crate::formats::terms::{TermEntry, TermMeta, TermsReader};
+ use crate::formats::FileKind;
+ use std::path::Path;
++use std::sync::Arc;
++
++/// P13：term 块缓存容量（块解码后条目；每 reader 固定上限）。
++const TERM_BLOCK_CACHE_CAP: usize = 48;
++
++/// P13：解码后的 term 块（SegmentReader 内共享缓存条目，Arc 只读复用）。
++#[derive(Debug)]
++pub struct TermBlockView {
++    /// 块所属字段 id。
++    pub field_id: u32,
++    /// 块内全部 term（升序）。
++    pub entries: Vec<TermEntry>,
++}
++
++/// P13：term 块级 LRU 缓存（每 reader 一份，跨查询复用）。
++///
++/// FsDirectory 下每次 `term_info` 都要 pread 整个 .trm 块 + 解码分配
++/// Vec<TermEntry>（or4 一次查询 4 词 × 5 段 = 20 次块读）；同一 reader 的
++/// 重复查询（or/term 高频路径）几乎全部命中缓存。
++#[derive(Debug)]
++struct TermBlockLru {
++    cap: usize,
++    /// 最近使用在前。
++    entries: Vec<(usize, Arc<TermBlockView>)>,
++}
++
++impl TermBlockLru {
++    fn new(cap: usize) -> Self {
++        TermBlockLru {
++            cap: cap.max(1),
++            entries: Vec::new(),
++        }
++    }
++
++    /// P14：只读命中查找（不动 LRU 顺序 → 读锁即可并发）。
++    fn peek(&self, block_idx: usize) -> Option<Arc<TermBlockView>> {
++        self.entries
++            .iter()
++            .find(|(i, _)| *i == block_idx)
++            .map(|(_, v)| v.clone())
++    }
++
++    fn insert(&mut self, block_idx: usize, view: Arc<TermBlockView>) {
++        if let Some(pos) = self.entries.iter().position(|(i, _)| *i == block_idx) {
++            self.entries.remove(pos);
++        }
++        if self.entries.len() >= self.cap {
++            self.entries.pop();
++        }
++        self.entries.insert(0, (block_idx, view));
++    }
++}
+ 
+ /// 段只读视图。
+ #[derive(Debug)]
+@@ -30,6 +127,9 @@ pub struct SegmentReader {
+     meta: SegmentMeta,
+     fst: fst::Map<Vec<u8>>,
+     terms: TermsReader,
++    /// P13：解码 term 块 LRU（跨查询复用；读路径共享）。
++    /// P14：RwLock 读多写少——命中路径只持读锁，多线程并发查询无互斥竞争。
++    terms_cache: parking_lot::RwLock<TermBlockLru>,
+     docs_slice: FileSlice,
+     pos_slice: Option<FileSlice>,
+     pay_slice: Option<FileSlice>,
+@@ -163,6 +263,7 @@ impl SegmentReader {
+             meta,
+             fst,
+             terms,
++            terms_cache: parking_lot::RwLock::new(TermBlockLru::new(TERM_BLOCK_CACHE_CAP)),
+             docs_slice,
+             pos_slice,
+             pay_slice,
+@@ -218,8 +319,13 @@ impl SegmentReader {
+         let Some(block_idx) = self.fst.get(&key) else {
+             return Ok(None);
+         };
+-        let (_, entries) = self.terms.block(block_idx as usize)?;
+-        Ok(entries.into_iter().find(|e| e.term == term).map(|e| e.meta))
++        // P13：走块级 LRU 缓存（跨查询复用；不再每次 pread + 解码分配）
++        let blk = self.terms_block(block_idx as usize)?;
++        Ok(blk
++            .entries
++            .iter()
++            .find(|e| e.term == term)
++            .map(|e| e.meta))
+     }
+ 
+     /// seek 到首个 ≥ target 的 term。
+@@ -235,41 +341,85 @@ impl SegmentReader {
+             return Ok(None);
+         }
+         let term = k[4..].to_vec();
+-        let (_, entries) = self.terms.block(block_idx as usize)?;
+-        Ok(entries.into_iter().find(|e| e.term == term))
++        let blk = self.terms_block(block_idx as usize)?;
++        Ok(blk
++            .entries
++            .iter()
++            .find(|e| e.term == term)
++            .cloned())
+     }
+ 
+     /// 收集字段中所有匹配自动机的 term（M4b 多词查询：prefix/wildcard/fuzzy/range）。
++    ///
++    /// P2 原型：fst 流式求交（跳过 4 字节 field_id 前缀后交给查询自动机），
++    /// 不匹配子树直接剪枝，避免线性扫描字段内全部 term。
+     pub fn terms_matching<A: fst::Automaton>(
+         &self,
+         field_id: u32,
+         aut: &A,
+-    ) -> Result<Vec<TermEntry>> {
++    ) -> Result<Vec<TermEntry>>
++    where
++        A::State: Clone,
++    {
+         use fst::{IntoStreamer, Streamer};
+-        let prefix = field_id.to_be_bytes().to_vec();
+-        // 实现：range ge(field 前缀) + 逐 term 自动机走查
+-        //（M4c 优化：fst search 与前缀自动机并交，直接跳过不匹配子树）
++        let prefix = field_id.to_be_bytes();
++        let wrapped = FieldPrefixedAutomaton {
++            prefix: &prefix,
++            aut,
++        };
+         let mut out = Vec::new();
+-        let mut stream = self.fst.range().ge(prefix.clone()).into_stream();
++        let mut stream = self.fst.search(wrapped).into_stream();
+         while let Some((key, block_idx)) = stream.next() {
+-            if !key.starts_with(&prefix) {
+-                break;
++            let term = &key[prefix.len()..];
++            let blk = self.terms_block(block_idx as usize)?;
++            if let Some(e) = blk.entries.iter().find(|e| e.term.as_slice() == term) {
++                out.push(e.clone());
+             }
++        }
++        Ok(out)
++    }
++
++    /// P5：仅返回匹配 term 的 meta（零 term 克隆分配 + 同块缓存游标复用）。
++    ///
++    /// FST 输出 key 全局升序；同块内 term 升序 → 块内游标单调前移。
++    pub fn terms_matching_metas<A: fst::Automaton>(
++        &self,
++        field_id: u32,
++        aut: &A,
++    ) -> Result<Vec<TermMeta>>
++    where
++        A::State: Clone,
++    {
++        use fst::{IntoStreamer, Streamer};
++        let prefix = field_id.to_be_bytes();
++        let wrapped = FieldPrefixedAutomaton {
++            prefix: &prefix,
++            aut,
++        };
++        let mut out = Vec::new();
++        let mut cached_idx: Option<usize> = None;
++        let mut cached: Option<Arc<TermBlockView>> = None;
++        let mut cursor = 0usize;
++        let mut stream = self.fst.search(wrapped).into_stream();
++        while let Some((key, block_idx)) = stream.next() {
+             let term = &key[prefix.len()..];
+-            let mut st = aut.start();
+-            let mut ok = true;
+-            for &b in term {
+-                st = aut.accept(&st, b);
+-                if !aut.can_match(&st) {
+-                    ok = false;
+-                    break;
++            let bidx = block_idx as usize;
++            if cached_idx != Some(bidx) {
++                let blk = self.terms_block(bidx)?;
++                cursor = blk
++                    .entries
++                    .partition_point(|e| e.term.as_slice() < term);
++                cached = Some(blk);
++                cached_idx = Some(bidx);
++            } else {
++                let list = &cached.as_ref().expect("cached block").entries;
++                while cursor < list.len() && list[cursor].term.as_slice() < term {
++                    cursor += 1;
+                 }
+             }
+-            if ok && aut.is_match(&st) {
+-                let (_, entries) = self.terms.block(block_idx as usize)?;
+-                if let Some(e) = entries.into_iter().find(|e| e.term == term) {
+-                    out.push(e);
+-                }
++            let list = &cached.as_ref().expect("cached block").entries;
++            if cursor < list.len() && list[cursor].term == term {
++                out.push(list[cursor].meta);
+             }
+         }
+         Ok(out)
+@@ -283,7 +433,9 @@ impl SegmentReader {
+             reader: self,
+             prefix,
+             stream,
+-            pending: std::collections::VecDeque::new(),
++            cache_block: usize::MAX,
++            cache: Vec::new(),
++            cache_pos: 0,
+             done: false,
+         })
+     }
+@@ -411,9 +563,26 @@ impl SegmentReader {
+         self.fst.range().ge(prefix)
+     }
+ 
+-    /// 读取 term 块（多词/range 查询用）。
+-    pub fn terms_block(&self, block_idx: usize) -> Result<(u32, Vec<TermEntry>)> {
+-        self.terms.block(block_idx)
++    /// P13：读取 term 块（reader 内 LRU 缓存；锁不跨 pread/解码，命中零 IO
++    /// 零分配）。P14：命中只持读锁（并发查询可共享）。
++    pub fn terms_block(&self, block_idx: usize) -> Result<Arc<TermBlockView>> {
++        if let Some(v) = self.terms_cache.read().peek(block_idx) {
++            return Ok(v);
++        }
++        let (field_id, entries) = self.terms.block(block_idx)?;
++        let view = Arc::new(TermBlockView { field_id, entries });
++        self.terms_cache.write().insert(block_idx, view.clone());
++        Ok(view)
++    }
++
++    /// P6：读取 term 块原始字节到复用缓冲（零分配）。
++    pub fn terms_read_block(&self, block_idx: usize, buf: &mut Vec<u8>) -> Result<()> {
++        self.terms.read_block_bytes(block_idx, buf)
++    }
++
++    /// P6：term 块总数。
++    pub fn terms_num_blocks(&self) -> usize {
++        self.terms.num_blocks()
+     }
+ 
+     /// 底层目录（index 层做 cleaner / 迁移用）。
+@@ -429,7 +598,7 @@ impl SegmentReader {
+ /// 量级的扫描段收益）。
+ #[derive(Debug, Default)]
+ pub struct TermsBlockCache {
+-    last: Option<(usize, Vec<TermEntry>)>,
++    last: Option<(usize, Arc<TermBlockView>, usize)>,
+ }
+ 
+ impl TermsBlockCache {
+@@ -445,15 +614,42 @@ impl TermsBlockCache {
+         block_idx: usize,
+         term: &[u8],
+     ) -> Result<Option<TermEntry>> {
+-        if let Some((idx, list)) = &self.last {
+-            if *idx == block_idx {
+-                return Ok(list.iter().find(|e| e.term == term).cloned());
+-            }
++        if self.last.as_ref().map(|(i, _, _)| *i) != Some(block_idx) {
++            let blk = seg.terms_block(block_idx)?;
++            self.last = Some((block_idx, blk, 0));
+         }
+-        let (_, list) = seg.terms_block(block_idx)?;
+-        let found = list.iter().find(|e| e.term == term).cloned();
+-        self.last = Some((block_idx, list));
+-        Ok(found)
++        let (_, blk, _) = self.last.as_ref().expect("cache filled");
++        Ok(blk
++            .entries
++            .iter()
++            .find(|e| e.term.as_slice() == term)
++            .cloned())
++    }
++
++    /// P3 原型：返回 `TermMeta` 拷贝（零分配），块内用顺序游标（FST 流按 key
++    /// 升序访问，同块内 term 单调递增 → 游标只需向前扫）。
++    pub fn find_meta(
++        &mut self,
++        seg: &SegmentReader,
++        block_idx: usize,
++        term: &[u8],
++    ) -> Result<Option<TermMeta>> {
++        if self.last.as_ref().map(|(i, _, _)| *i) != Some(block_idx) {
++            let blk = seg.terms_block(block_idx)?;
++            self.last = Some((block_idx, blk, 0));
++        }
++        let (_, blk, cur) = self.last.as_mut().expect("cache filled");
++        let list = &blk.entries;
++        let mut i = *cur;
++        while i < list.len() && list[i].term.as_slice() < term {
++            i += 1;
++        }
++        *cur = i;
++        Ok(if i < list.len() && list[i].term == term {
++            Some(list[i].meta)
++        } else {
++            None
++        })
+     }
+ }
+ 
+@@ -462,15 +658,19 @@ pub struct TermIter<'r> {
+     reader: &'r SegmentReader,
+     prefix: Vec<u8>,
+     stream: FstStreamAdapter<'r>,
+-    /// 当前块剩余 entries。
+-    pending: std::collections::VecDeque<TermEntry>,
++    /// P10：当前块缓存（同块后续 FST key 按游标顺序取）。原实现每 key 都
++    /// 整块解码 `terms.block`（pk/num/price 百万级 term → 海量重复解码+分配）。
++    cache_block: usize,
++    cache: Vec<TermEntry>,
++    cache_pos: usize,
+     done: bool,
+ }
+ 
+ impl std::fmt::Debug for TermIter<'_> {
+     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+         f.debug_struct("TermIter")
+-            .field("pending", &self.pending.len())
++            .field("cache_block", &self.cache_block)
++            .field("cache_pos", &self.cache_pos)
+             .field("done", &self.done)
+             .finish()
+     }
+@@ -480,9 +680,6 @@ impl TermIter<'_> {
+     /// 下一个 term。
+     pub fn next_entry(&mut self) -> Result<Option<TermEntry>> {
+         loop {
+-            if let Some(e) = self.pending.pop_front() {
+-                return Ok(Some(e));
+-            }
+             if self.done {
+                 return Ok(None);
+             }
+@@ -494,12 +691,27 @@ impl TermIter<'_> {
+                 self.done = true;
+                 return Ok(None);
+             }
+-            // 只保留与当前 fst key 匹配的 entry（同块其他 key 由后续 stream 项各自触发）
+-            let term = key[self.prefix.len()..].to_vec();
+-            let (_, entries) = self.reader.terms.block(block_idx as usize)?;
+-            if let Some(e) = entries.into_iter().find(|e| e.term == term) {
+-                self.pending.push_back(e);
++            let term = &key[self.prefix.len()..];
++            let bidx = block_idx as usize;
++            if bidx != self.cache_block {
++                let (_, entries) = self.reader.terms.block(bidx)?;
++                self.cache = entries;
++                self.cache_block = bidx;
++                self.cache_pos = 0;
++            }
++            // FST key 序 == 块内 term 序：命中游标直接返回（避免块内线性查找）
++            if let Some(e) = self.cache.get(self.cache_pos) {
++                if e.term.as_slice() == term {
++                    self.cache_pos += 1;
++                    return Ok(Some(e.clone()));
++                }
++            }
++            // 回退：块内查找（防御 FST 与块内容不一致的非顺序场景）
++            if let Some(pos) = self.cache.iter().position(|e| e.term.as_slice() == term) {
++                self.cache_pos = pos + 1;
++                return Ok(Some(self.cache[pos].clone()));
+             }
++            // 未命中：跳过该 key（与旧语义一致）
+         }
+     }
+ }
+diff --git a/crates/scrutari/src/search/iterator.rs b/crates/scrutari/src/search/iterator.rs
+index 61641fe..d2f181f 100644
+--- a/crates/scrutari/src/search/iterator.rs
++++ b/crates/scrutari/src/search/iterator.rs
+@@ -262,6 +262,10 @@ pub struct TermLeaf<'a> {
+     scorer: crate::search::scorer::TermScorerCtx<'a>,
+     /// 跳过已删除文档。
+     live_only: bool,
++    /// P9：block-max 缓存（当前块号 → 块末 doc 与块分数上界；块变化时重算）。
++    blk_id: usize,
++    blk_last: u32,
++    blk_ub: f32,
+ }
+ 
+ impl<'a> TermLeaf<'a> {
+@@ -328,9 +332,35 @@ impl<'a> TermLeaf<'a> {
+             freq: 0,
+             scorer,
+             live_only,
++            blk_id: usize::MAX,
++            blk_last: u32::MAX,
++            blk_ub: 0.0,
+         }
+     }
+ 
++    /// P9：当前块的 `(块末 doc, 块分数上界)`（仅在 cur 有效时语义明确）。
++    ///
++    /// 块上界取自 skip 元数据 `(max_freq, min_len)`；单块 term 用全局上界且
++    /// 块末视为 `u32::MAX`（剩余 doc 全在该块内）。块号未变时走缓存。
++    pub fn block_bounds(&mut self) -> (u32, f32) {
++        let id = self.it.cur_block_id();
++        if id != self.blk_id {
++            let (last, ub) = match self.it.cur_block_meta() {
++                Some((mf, ml)) => (self.it.cur_block_last(), self.scorer.block_ub(mf, ml)),
++                None => (u32::MAX, self.scorer.upper_bound()),
++            };
++            self.blk_id = id;
++            self.blk_last = last;
++            self.blk_ub = ub;
++        }
++        (self.blk_last, self.blk_ub)
++    }
++
++    /// P9：全局分数上界（BM25: `idf*(k1+1)*boost`）。
++    pub fn upper_bound(&self) -> f32 {
++        self.scorer.upper_bound()
++    }
++
+     fn next_alive(&mut self) -> Option<(DocId, u32)> {
+         loop {
+             let (doc, freq) = self.it.advance()?;
+@@ -499,10 +529,58 @@ impl Ord for HeapNode {
+     }
+ }
+ 
++/// 并集引擎最小堆/数组节点（P5：8 字节紧凑槽位，替代 BinaryHeap<HeapNode>——
++/// perf 实证 or4/prefix/zh or2 热路径 BinaryHeap pop/push 占 9–14%）。
++#[derive(Clone, Copy)]
++struct UNode {
++    doc: u32,
++    idx: u32,
++}
++
++/// 并集小 k 阈值：≤ 此值用无序数组线性扫描（k≤8 时 O(k) 常数远小于堆 sift）。
++const SMALL_UNION_K: usize = 8;
++
++/// 最小堆下沉（UNode 按 doc 比较；稳定不影响语义——同 doc 节点全部合并）。
++#[inline]
++fn unode_sift_down(nodes: &mut [UNode], mut i: usize) {
++    let n = nodes.len();
++    let item = nodes[i];
++    loop {
++        let mut c = 2 * i + 1;
++        if c >= n {
++            break;
++        }
++        if c + 1 < n && nodes[c + 1].doc < nodes[c].doc {
++            c += 1;
++        }
++        if nodes[c].doc >= item.doc {
++            break;
++        }
++        nodes[i] = nodes[c];
++        i = c;
++    }
++    nodes[i] = item;
++}
++
++/// 原地建堆（Floyd）。
++fn unode_heapify(nodes: &mut [UNode]) {
++    let n = nodes.len();
++    if n < 2 {
++        return;
++    }
++    for i in (0..n / 2).rev() {
++        unode_sift_down(nodes, i);
++    }
++}
++
+ /// disjunction（k 路并集，最小堆驱动；score = Σ 命中子分）。
++///
++/// P5：小 k（≤ [`SMALL_UNION_K`]）无序数组线性合并（无堆操作）；大 k 自研
++/// 紧凑堆 + 原地替换根后 sift_down（每次推进 1 次 sift 而非 pop+push 2 次）。
+ pub struct Disjunction<'a> {
+     subs: Vec<Box<dyn DocIterator + Send + 'a>>,
+-    heap: BinaryHeap<HeapNode>,
++    nodes: Vec<UNode>,
++    heap_mode: bool,
+     cur: Option<DocId>,
+     /// advance 时捕获的合成分数（命中子迭代器推进走之后仍可读）。
+     last_score: f32,
+@@ -511,15 +589,23 @@ pub struct Disjunction<'a> {
+ impl<'a> Disjunction<'a> {
+     /// 创建并集迭代器（按 cost 升序排列子迭代器可提升剪枝效率）。
+     pub fn new(mut subs: Vec<Box<dyn DocIterator + Send + 'a>>) -> Self {
+-        let mut heap = BinaryHeap::with_capacity(subs.len());
++        let mut nodes = Vec::with_capacity(subs.len());
+         for (idx, it) in subs.iter_mut().enumerate() {
+             if let Some(doc) = it.advance() {
+-                heap.push(HeapNode { doc, idx });
++                nodes.push(UNode {
++                    doc,
++                    idx: idx as u32,
++                });
+             }
+         }
++        let heap_mode = nodes.len() > SMALL_UNION_K;
++        if heap_mode {
++            unode_heapify(&mut nodes);
++        }
+         Disjunction {
+             subs,
+-            heap,
++            nodes,
++            heap_mode,
+             cur: None,
+             last_score: 0.0,
+         }
+@@ -528,31 +614,62 @@ impl<'a> Disjunction<'a> {
+ 
+ impl<'a> DocIterator for Disjunction<'a> {
+     fn advance(&mut self) -> Option<DocId> {
+-        // 取堆顶（最小 doc），合并所有同 doc 的子迭代器；耗尽契约 doc()=u32::MAX。
+-        // 关键：先捕获各命中子分数再推进（推进后 doc() 已越过 cur，无法回读）。
+-        let Some(top) = self.heap.pop() else {
++        if self.nodes.is_empty() {
+             self.cur = None;
+             self.last_score = 0.0;
+             return None;
+-        };
+-        let doc = top.doc;
+-        let mut score = self.subs[top.idx].score();
+-        // top 只推进一次（经典 disjunction 结构；循环体内不得重复推进 top）
+-        if let Some(next) = self.subs[top.idx].advance() {
+-            self.heap.push(HeapNode {
+-                doc: next,
+-                idx: top.idx,
+-            });
+-        }
+-        // 合并其余同 doc 节点：先捕分再推进
+-        while self.heap.peek().is_some_and(|n| n.doc == doc) {
+-            let node = self.heap.pop().unwrap();
+-            score += self.subs[node.idx].score();
+-            if let Some(next) = self.subs[node.idx].advance() {
+-                self.heap.push(HeapNode {
+-                    doc: next,
+-                    idx: node.idx,
+-                });
++        }
++        if !self.heap_mode {
++            // 小 k：线性扫最小 doc，再合并所有同 doc 子迭代器（先捕分再推进）
++            let mut min_doc = u32::MAX;
++            for n in &self.nodes {
++                if n.doc < min_doc {
++                    min_doc = n.doc;
++                }
++            }
++            if min_doc == u32::MAX {
++                self.nodes.clear();
++                self.cur = None;
++                self.last_score = 0.0;
++                return None;
++            }
++            let mut score = 0.0f32;
++            for n in self.nodes.iter_mut() {
++                if n.doc == min_doc {
++                    let idx = n.idx as usize;
++                    score += self.subs[idx].score();
++                    n.doc = match self.subs[idx].advance() {
++                        Some(d) => d,
++                        None => u32::MAX,
++                    };
++                }
++            }
++            self.cur = Some(min_doc);
++            self.last_score = score;
++            return Some(min_doc);
++        }
++        // 大 k：堆顶即最小 doc；同 doc 节点循环合并。
++        let doc = self.nodes[0].doc;
++        let mut score = 0.0f32;
++        loop {
++            let idx = self.nodes[0].idx as usize;
++            score += self.subs[idx].score();
++            match self.subs[idx].advance() {
++                Some(next) => {
++                    self.nodes[0].doc = next;
++                    unode_sift_down(&mut self.nodes, 0);
++                }
++                None => {
++                    let last = self.nodes.pop().expect("non-empty heap");
++                    if self.nodes.is_empty() {
++                        break;
++                    }
++                    self.nodes[0] = last;
++                    unode_sift_down(&mut self.nodes, 0);
++                }
++            }
++            if self.nodes.is_empty() || self.nodes[0].doc != doc {
++                break;
+             }
+         }
+         self.cur = Some(doc);
+@@ -561,13 +678,20 @@ impl<'a> DocIterator for Disjunction<'a> {
+     }
+ 
+     fn seek(&mut self, target: DocId) -> Option<DocId> {
+-        // 对所有子迭代器 seek(target) 后重建堆
+-        self.heap.clear();
++        // 对所有子迭代器 seek(target) 后重建堆/数组
++        self.nodes.clear();
+         for (idx, it) in self.subs.iter_mut().enumerate() {
+             if let Some(doc) = it.seek(target) {
+-                self.heap.push(HeapNode { doc, idx });
++                self.nodes.push(UNode {
++                    doc,
++                    idx: idx as u32,
++                });
+             }
+         }
++        self.heap_mode = self.nodes.len() > SMALL_UNION_K;
++        if self.heap_mode {
++            unode_heapify(&mut self.nodes);
++        }
+         self.advance()
+     }
+ 
+@@ -589,6 +713,139 @@ impl<'a> DocIterator for Disjunction<'a> {
+     }
+ }
+ 
++/// P5：term 并集专用引擎（去虚化：直接持有 `Vec<TermLeaf>`，无 Box<dyn>
++/// 逐子虚调用；合并算法与 [`Disjunction`] 相同：小 k 线性 / 大 k 紧凑堆）。
++pub struct TermUnion<'a> {
++    leaves: Vec<TermLeaf<'a>>,
++    nodes: Vec<UNode>,
++    heap_mode: bool,
++    cur: Option<DocId>,
++    last_score: f32,
++}
++
++impl<'a> TermUnion<'a> {
++    /// 创建（叶子须已按 term 构造，live 过滤在叶内）。
++    pub fn new(mut leaves: Vec<TermLeaf<'a>>) -> Self {
++        let mut nodes = Vec::with_capacity(leaves.len());
++        for (idx, leaf) in leaves.iter_mut().enumerate() {
++            if let Some(doc) = leaf.advance() {
++                nodes.push(UNode {
++                    doc,
++                    idx: idx as u32,
++                });
++            }
++        }
++        let heap_mode = nodes.len() > SMALL_UNION_K;
++        if heap_mode {
++            unode_heapify(&mut nodes);
++        }
++        TermUnion {
++            leaves,
++            nodes,
++            heap_mode,
++            cur: None,
++            last_score: 0.0,
++        }
++    }
++}
++
++impl<'a> DocIterator for TermUnion<'a> {
++    fn advance(&mut self) -> Option<DocId> {
++        if self.nodes.is_empty() {
++            self.cur = None;
++            self.last_score = 0.0;
++            return None;
++        }
++        if !self.heap_mode {
++            let mut min_doc = u32::MAX;
++            for n in &self.nodes {
++                if n.doc < min_doc {
++                    min_doc = n.doc;
++                }
++            }
++            if min_doc == u32::MAX {
++                self.nodes.clear();
++                self.cur = None;
++                self.last_score = 0.0;
++                return None;
++            }
++            let mut score = 0.0f32;
++            for n in self.nodes.iter_mut() {
++                if n.doc == min_doc {
++                    let idx = n.idx as usize;
++                    score += self.leaves[idx].score();
++                    n.doc = match self.leaves[idx].advance() {
++                        Some(d) => d,
++                        None => u32::MAX,
++                    };
++                }
++            }
++            self.cur = Some(min_doc);
++            self.last_score = score;
++            return Some(min_doc);
++        }
++        let doc = self.nodes[0].doc;
++        let mut score = 0.0f32;
++        loop {
++            let idx = self.nodes[0].idx as usize;
++            score += self.leaves[idx].score();
++            match self.leaves[idx].advance() {
++                Some(next) => {
++                    self.nodes[0].doc = next;
++                    unode_sift_down(&mut self.nodes, 0);
++                }
++                None => {
++                    let last = self.nodes.pop().expect("non-empty heap");
++                    if self.nodes.is_empty() {
++                        break;
++                    }
++                    self.nodes[0] = last;
++                    unode_sift_down(&mut self.nodes, 0);
++                }
++            }
++            if self.nodes.is_empty() || self.nodes[0].doc != doc {
++                break;
++            }
++        }
++        self.cur = Some(doc);
++        self.last_score = score;
++        Some(doc)
++    }
++
++    fn seek(&mut self, target: DocId) -> Option<DocId> {
++        self.nodes.clear();
++        for (idx, leaf) in self.leaves.iter_mut().enumerate() {
++            if let Some(doc) = leaf.seek(target) {
++                self.nodes.push(UNode {
++                    doc,
++                    idx: idx as u32,
++                });
++            }
++        }
++        self.heap_mode = self.nodes.len() > SMALL_UNION_K;
++        if self.heap_mode {
++            unode_heapify(&mut self.nodes);
++        }
++        self.advance()
++    }
++
++    fn doc(&self) -> DocId {
++        self.cur.unwrap_or(u32::MAX)
++    }
++
++    fn score(&self) -> f32 {
++        self.last_score
++    }
++
++    fn size_hint(&self) -> u64 {
++        self.leaves
++            .iter()
++            .map(|l| l.size_hint())
++            .sum::<u64>()
++            .min(u64::MAX / 2)
++    }
++}
++
+ /// conjunction（k 路交集：least-cost lead + 其余 seek；score = Σ 子分）。
+ pub struct Conjunction<'a> {
+     subs: Vec<Box<dyn DocIterator + Send + 'a>>,
+diff --git a/crates/scrutari/src/search/mod.rs b/crates/scrutari/src/search/mod.rs
+index 3abf6d9..b45861d 100644
+--- a/crates/scrutari/src/search/mod.rs
++++ b/crates/scrutari/src/search/mod.rs
+@@ -11,7 +11,7 @@ use crate::error::{Result, ScrutariError};
+ use crate::formats::terms::TermMeta;
+ use crate::index::index_reader::IndexState;
+ use crate::index::segment_reader::SegmentReader;
+-use iterator::{Conjunction, Disjunction, DocId, DocIterator, Exclusion, TermLeaf};
++use iterator::{Conjunction, Disjunction, DocId, DocIterator, Exclusion, TermLeaf, TermUnion};
+ pub use scorer::ScorerKind;
+ 
+ /// 单条命中。
+@@ -129,13 +129,25 @@ impl Default for SearchOptions {
+ /// 查询编译产物：per-segment 可执行的工厂。
+ ///
+ /// 段无关的部分（Query 树）保留原样；执行时按段绑定统计与迭代器。
+-#[derive(Debug, Clone)]
++/// P9：regex 自动机（dense DFA）在 prepare 期编译一次，各段/多次搜索复用。
++#[derive(Clone)]
+ pub struct PreparedQuery {
+     query: Query,
++    regex: Option<std::sync::Arc<automaton::RegexAutomaton>>,
++}
++
++impl std::fmt::Debug for PreparedQuery {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_struct("PreparedQuery")
++            .field("query", &self.query)
++            .field("regex_cached", &self.regex.is_some())
++            .finish()
++    }
+ }
+ 
+ /// 编译查询。
+ pub fn prepare(query: &Query) -> Result<PreparedQuery> {
++    let mut regex = None;
+     match query {
+         Query::Term { field, term, boost } => {
+             if term.is_empty() {
+@@ -210,9 +222,10 @@ pub fn prepare(query: &Query) -> Result<PreparedQuery> {
+             let pat = std::str::from_utf8(pattern).map_err(|_| {
+                 ScrutariError::InvalidArgument("regex pattern must be valid UTF-8".into())
+             })?;
+-            // fail-fast：编译期拒绝非法/超限模式（执行期各段重复编译仅耗 CPU）
+-            crate::search::automaton::RegexAutomaton::new(pat)
++            // fail-fast：编译期拒绝非法/超限模式；编译产物缓存供执行期复用
++            let aut = crate::search::automaton::RegexAutomaton::new(pat)
+                 .map_err(ScrutariError::InvalidArgument)?;
++            regex = Some(std::sync::Arc::new(aut));
+         }
+         Query::Range { field, .. } | Query::GranularRange { field, .. } => {
+             if field.is_empty() {
+@@ -274,6 +287,7 @@ pub fn prepare(query: &Query) -> Result<PreparedQuery> {
+     }
+     Ok(PreparedQuery {
+         query: query.clone(),
++        regex,
+     })
+ }
+ 
+@@ -304,6 +318,20 @@ pub fn search(
+             return search_term_topk(state, field, term, *boost, opts);
+         }
+     }
++    // P1 原型：FieldExists 恒 0 分 → 结果 = 按 (seg, doc) 升序的前 k 个存活 doc，
++    // 无需物化全量存在性列/遍历 TopK。
++    if let Query::FieldExists { field } = &prepared.query {
++        return search_field_exists(state, field, opts.top_k);
++    }
++    // P5：并集 top-k 专用路径（Or-of-terms / Terms / Prefix / Wildcard / Fuzzy /
++    // Regex）：具体类型 TermUnion（去 Box<dyn> 逐子虚调用 + 紧凑小 k 线性/大 k 堆）
++    // + 紧致 topk 循环；语义与通用路径逐命中一致（同 per-segment TopK + 全局
++    // (score, seg, doc) tie-break）。
++    if opts.top_k != usize::MAX && opts.top_k > 0 && opts.scorer != ScorerKind::None
++        && union_topk_applicable(&prepared.query)
++    {
++        return search_union_topk(state, &prepared.query, prepared.regex.as_deref(), opts);
++    }
+     // M10e：有界 TopK（perf 实证 prefix 26672 Hits 全排序为该 case 第一热点；
+     // 通用路径此前收集全部命中再 sort+truncate，O(N log N)）。
+     // 与 M7c 单 term 路径同构：per-segment TopK（平局保留 doc 小者）+
+@@ -315,7 +343,12 @@ pub fn search(
+         // golden 依赖 full 参照 = score 排序序列）
+         let mut hits: Vec<Hit> = Vec::new();
+         for (seg_idx, seg) in state.segments().iter().enumerate() {
+-            let mut it = execute_segment(seg, &prepared.query, opts.scorer)?;
++            let mut it = execute_segment_impl(
++                seg,
++                &prepared.query,
++                opts.scorer,
++                prepared.regex.as_deref(),
++            )?;
+             while let Some(_doc) = it.advance() {
+                 let score = it.score();
+                 hits.push(Hit {
+@@ -336,7 +369,12 @@ pub fn search(
+     }
+     let mut merged: Vec<Hit> = Vec::new();
+     for (seg_idx, seg) in state.segments().iter().enumerate() {
+-        let mut it = execute_segment(seg, &prepared.query, opts.scorer)?;
++        let mut it = execute_segment_impl(
++            seg,
++            &prepared.query,
++            opts.scorer,
++            prepared.regex.as_deref(),
++        )?;
+         let mut topk = wand::TopK::new(opts.top_k);
+         while let Some(_doc) = it.advance() {
+             let score = it.score();
+@@ -361,6 +399,37 @@ pub fn search(
+     Ok(merged)
+ }
+ 
++/// FieldExists 专用路径：分数恒 0，全局 tie-break 为 (segment, doc) 升序；
++/// 有界 top-k 只需前 k 个存活 doc（top_k=MAX 时为全部按序 doc）。
++fn search_field_exists(state: &IndexState, field: &str, top_k: usize) -> Result<Vec<Hit>> {
++    let mut hits: Vec<Hit> = Vec::new();
++    if top_k == 0 {
++        return Ok(hits);
++    }
++    'outer: for (seg_idx, seg) in state.segments().iter().enumerate() {
++        let Some(fid) = seg.meta().field_by_name(field).map(|f| f.id) else {
++            continue;
++        };
++        let Some(ex) = seg.field_exists_docs(fid) else {
++            continue;
++        };
++        for d in ex.iter() {
++            if seg.is_masked(d) {
++                continue;
++            }
++            hits.push(Hit {
++                segment: seg_idx,
++                doc: d,
++                score: 0.0,
++            });
++            if hits.len() >= top_k {
++                break 'outer;
++            }
++        }
++    }
++    Ok(hits)
++}
++
+ /// 单 term top-k 专用路径（M7c）：per-segment TopK + skip 块 max_freq θ 剪枝。
+ ///
+ /// 与通用路径结果完全一致：per-segment top-k（并列保留 doc 小者，与全局
+@@ -387,39 +456,82 @@ fn search_term_topk(
+             opts.scorer,
+             boost,
+         );
+-        let mut leaf = TermLeaf::new(seg, fid, meta, sc, true);
+-        let mut local = wand::TopK::new(opts.top_k);
+-        // pending：剪枝重定位后待处理的 doc（块首命中不得丢失）
+-        let mut pending: Option<u32> = None;
+-        loop {
+-            let doc = match pending.take() {
+-                Some(d) => d,
+-                None => match leaf.advance() {
+-                    Some(d) => d,
+-                    None => break,
+-                },
+-            };
+-            let score = leaf.score();
+-            local.push(score, doc);
+-            let theta = local.theta();
+-            if theta <= 0.0 {
+-                continue; // 堆未满
+-            }
+-            // M10 block-max：skip 条目携带 (max_freq, min_len)，块分数上界
+-            // ub = boost·idf·core(max_freq, min_len)——core 对 freq 单调增、
+-            // 对 len 单调减 → ub ≥ 块内任何 doc 实际分数。ub ≤ θ 的整块
+-            // 不可能进堆（score == θ 的平局 doc 因 doc 升序 tie-break——
+-            // 剩余 doc 恒大于已入堆 doc——同样不可能）。可证正确且无需
+-            // 任何 x/ceil/floor 数学逆推（原 M7c min_freq_for_theta 弃用）。
+-            match leaf.prune_to_min_score(theta)? {
+-                crate::formats::postings::SkipPrune::Continue => {}
+-                crate::formats::postings::SkipPrune::Repositioned(d, _) => pending = Some(d),
+-                crate::formats::postings::SkipPrune::Exhausted => {
+-                    break; // 本段剩余全部块 ub ≤ θ
+-                }
+-            }
++        let leaf = TermLeaf::new(seg, fid, meta, sc, true);
++        let local = wand::leaf_topk(leaf, opts.top_k)?;
++        for (s, d) in local {
++            hits.push(Hit {
++                segment: seg_idx,
++                doc: d,
++                score: s,
++            });
++        }
++    }
++    hits.sort_by(|a, b| {
++        b.score
++            .partial_cmp(&a.score)
++            .unwrap_or(std::cmp::Ordering::Equal)
++            .then(a.segment.cmp(&b.segment))
++            .then(a.doc.cmp(&b.doc))
++    });
++    hits.truncate(opts.top_k);
++    Ok(hits)
++}
++
++/// P5：并集 top-k 专用路径适用性判定（仅纯并集查询；其余走通用执行器）。
++fn union_topk_applicable(q: &Query) -> bool {
++    match q {
++        Query::Terms { terms, .. } => !terms.is_empty(),
++        Query::Prefix { .. }
++        | Query::Wildcard { .. }
++        | Query::Fuzzy { .. }
++        | Query::Regex { .. } => true,
++        Query::Or(subs) => {
++            !subs.is_empty()
++                && subs
++                    .iter()
++                    .all(|s| matches!(s, Query::Term { .. }))
++        }
++        _ => false,
++    }
++}
++
++/// P9：并集 top-k 专用路径（BM25 走 block-max WAND；其余打分器走具体类型
++/// TermUnion）。
++///
++/// 与通用路径结果完全一致：per-segment TopK（并列保留 doc 小者）+ 全局
++/// (score desc, seg asc, doc asc) 排序截断。
++fn search_union_topk(
++    state: &IndexState,
++    query: &Query,
++    regex_aut: Option<&automaton::RegexAutomaton>,
++    opts: &SearchOptions,
++) -> Result<Vec<Hit>> {
++    let mut hits: Vec<Hit> = Vec::new();
++    // BM25 才有安全的全局/块上界（TfIdf 的 sqrt(tf) 无界 → 走普通并集引擎）
++    let use_bmw = opts.scorer == ScorerKind::Bm25;
++    for (seg_idx, seg) in state.segments().iter().enumerate() {
++        let leaves = build_union_leaves(seg, query, opts.scorer, regex_aut)?;
++        if leaves.is_empty() {
++            continue;
+         }
+-        for (s, d) in local.into_vec() {
++        let local: Vec<(f32, u32)> = if leaves.len() == 1 {
++            // 单叶并集：走单 term 的 block-max 整块跳过路径
++            let leaf = leaves.into_iter().next().unwrap();
++            wand::leaf_topk(leaf, opts.top_k)?
++        } else if use_bmw && leaves.len() >= 5 {
++            // P9：多叶（regex/prefix 等）才用 block-max WAND——小 k 同频并集
++            // 剪枝收益低于每步窗口/pivot 维护开销，保留扁平 TermUnion
++            wand::union_wand_topk(leaves, opts.top_k)
++        } else {
++            let mut union = TermUnion::new(leaves);
++            let mut local = wand::TopK::new(opts.top_k);
++            while let Some(doc) = union.advance() {
++                let score = union.score();
++                local.push(score, doc);
++            }
++            local.into_vec()
++        };
++        for (s, d) in local {
+             hits.push(Hit {
+                 segment: seg_idx,
+                 doc: d,
+@@ -438,11 +550,123 @@ fn search_term_topk(
+     Ok(hits)
+ }
+ 
++/// P5：按查询形状解析并集叶子（term、自动机匹配 term 集合；缺字段/缺 term 跳过）。
++fn build_union_leaves<'a>(
++    seg: &'a SegmentReader,
++    query: &Query,
++    scorer_kind: ScorerKind,
++    regex_aut: Option<&automaton::RegexAutomaton>,
++) -> Result<Vec<TermLeaf<'a>>> {
++    let mut leaves: Vec<TermLeaf<'a>> = Vec::new();
++    let push_term = |fid: u32, meta: TermMeta, boost: f32, leaves: &mut Vec<TermLeaf<'a>>| {
++        let sc = crate::search::scorer::TermScorerCtx::new(
++            seg,
++            fid,
++            meta.docs_count,
++            scorer_kind,
++            boost,
++        );
++        leaves.push(TermLeaf::new(seg, fid, meta, sc, true));
++    };
++    match query {
++        Query::Terms { field, terms } => {
++            let Some(fid) = seg.meta().field_by_name(field).map(|f| f.id) else {
++                return Ok(leaves);
++            };
++            for t in terms {
++                if let Some(meta) = seg.term_info(fid, t)? {
++                    push_term(fid, meta, 1.0, &mut leaves);
++                }
++            }
++        }
++        Query::Or(subs) => {
++            for s in subs {
++                if let Query::Term { field, term, boost } = s {
++                    let Some(fid) = seg.meta().field_by_name(field).map(|f| f.id) else {
++                        continue;
++                    };
++                    if let Some(meta) = seg.term_info(fid, term)? {
++                        push_term(fid, meta, *boost, &mut leaves);
++                    }
++                }
++            }
++        }
++        Query::Prefix { field, prefix } => {
++            let Some(fid) = seg.meta().field_by_name(field).map(|f| f.id) else {
++                return Ok(leaves);
++            };
++            let aut = automaton::prefix_automaton(prefix);
++            for meta in seg.terms_matching_metas(fid, &aut)? {
++                push_term(fid, meta, 1.0, &mut leaves);
++            }
++        }
++        Query::Wildcard { field, pattern } => {
++            let Some(fid) = seg.meta().field_by_name(field).map(|f| f.id) else {
++                return Ok(leaves);
++            };
++            let Some(aut) = automaton::WildcardAutomaton::new(pattern) else {
++                return Err(ScrutariError::InvalidArgument(
++                    "wildcard pattern > 64 bytes".into(),
++                ));
++            };
++            for meta in seg.terms_matching_metas(fid, &aut)? {
++                push_term(fid, meta, 1.0, &mut leaves);
++            }
++        }
++        Query::Fuzzy {
++            field,
++            term,
++            max_edits,
++        } => {
++            let Some(fid) = seg.meta().field_by_name(field).map(|f| f.id) else {
++                return Ok(leaves);
++            };
++            let term_str = String::from_utf8_lossy(term).into_owned();
++            let aut = automaton::FuzzyAutomaton::new(&term_str, *max_edits);
++            for meta in seg.terms_matching_metas(fid, &aut)? {
++                push_term(fid, meta, 1.0, &mut leaves);
++            }
++        }
++        Query::Regex { field, pattern } => {
++            let Some(fid) = seg.meta().field_by_name(field).map(|f| f.id) else {
++                return Ok(leaves);
++            };
++            let compiled;
++            let aut = match regex_aut {
++                Some(a) => a,
++                None => {
++                    let pat = std::str::from_utf8(pattern).map_err(|_| {
++                        ScrutariError::InvalidArgument("regex pattern must be valid UTF-8".into())
++                    })?;
++                    compiled = automaton::RegexAutomaton::new(pat)
++                        .map_err(ScrutariError::InvalidArgument)?;
++                    &compiled
++                }
++            };
++            for meta in seg.terms_matching_metas(fid, aut)? {
++                push_term(fid, meta, 1.0, &mut leaves);
++            }
++        }
++        _ => {}
++    }
++    Ok(leaves)
++}
++
+ /// 在单段上执行查询 → doc 迭代器（含打分）。
+ pub fn execute_segment<'a>(
+     seg: &'a SegmentReader,
+     query: &Query,
+     scorer_kind: ScorerKind,
++) -> Result<Box<dyn DocIterator + Send + 'a>> {
++    execute_segment_impl(seg, query, scorer_kind, None)
++}
++
++/// P9：带预编译 regex 自动机的段执行入口（search 路径复用 prepare 缓存）。
++fn execute_segment_impl<'a>(
++    seg: &'a SegmentReader,
++    query: &Query,
++    scorer_kind: ScorerKind,
++    regex_aut: Option<&automaton::RegexAutomaton>,
+ ) -> Result<Box<dyn DocIterator + Send + 'a>> {
+     match query {
+         Query::Term { field, term, boost } => {
+@@ -477,25 +701,25 @@ pub fn execute_segment<'a>(
+         Query::And(subs) => {
+             let mut iters = Vec::with_capacity(subs.len());
+             for s in subs {
+-                iters.push(execute_segment(seg, s, scorer_kind)?);
++                iters.push(execute_segment_impl(seg, s, scorer_kind, regex_aut)?);
+             }
+             Ok(Box::new(Conjunction::new(iters)))
+         }
+         Query::Or(subs) => {
+             let mut iters = Vec::with_capacity(subs.len());
+             for s in subs {
+-                iters.push(execute_segment(seg, s, scorer_kind)?);
++                iters.push(execute_segment_impl(seg, s, scorer_kind, regex_aut)?);
+             }
+             Ok(Box::new(Disjunction::new(iters)))
+         }
+         Query::Not { incl, excl } => {
+-            let incl_it = execute_segment(seg, incl, scorer_kind)?;
+-            let excl_it = execute_segment(seg, excl, scorer_kind)?;
++            let incl_it = execute_segment_impl(seg, incl, scorer_kind, regex_aut)?;
++            let excl_it = execute_segment_impl(seg, excl, scorer_kind, regex_aut)?;
+             Ok(Box::new(Exclusion::new(incl_it, excl_it)))
+         }
+         Query::Boost { inner, boost } => {
+             // 提升语义：分数 × boost
+-            let inner_it = execute_segment(seg, inner, scorer_kind)?;
++            let inner_it = execute_segment_impl(seg, inner, scorer_kind, regex_aut)?;
+             let b = *boost;
+             Ok(Box::new(BoostIterator {
+                 inner: inner_it,
+@@ -514,12 +738,12 @@ pub fn execute_segment<'a>(
+                     boost: 1.0,
+                 })
+                 .collect();
+-            execute_segment(seg, &Query::Or(or), scorer_kind)
++            execute_segment_impl(seg, &Query::Or(or), scorer_kind, regex_aut)
+         }
+         Query::MinMatch { subs, min_match } => {
+             let mut iters = Vec::with_capacity(subs.len());
+             for s in subs {
+-                iters.push(execute_segment(seg, s, scorer_kind)?);
++                iters.push(execute_segment_impl(seg, s, scorer_kind, regex_aut)?);
+             }
+             Ok(Box::new(iterator::MinMatch::new(iters, *min_match)))
+         }
+@@ -562,7 +786,12 @@ pub fn execute_segment<'a>(
+                     boost: 1.0,
+                 })
+                 .collect();
+-            execute_segment(seg, &Query::MinMatch { subs, min_match }, scorer_kind)
++            execute_segment_impl(
++                seg,
++                &Query::MinMatch { subs, min_match },
++                scorer_kind,
++                regex_aut,
++            )
+         }
+         Query::ByNestedFilter {
+             key_field,
+@@ -573,7 +802,7 @@ pub fn execute_segment<'a>(
+                 return Ok(Box::new(iterator::EmptyIterator::new()));
+             };
+             // 1. nested 命中物化（叶子迭代器均为 live-only）
+-            let mut nested_it = execute_segment(seg, nested, scorer_kind)?;
++            let mut nested_it = execute_segment_impl(seg, nested, scorer_kind, regex_aut)?;
+             let mut nested_docs = std::collections::HashSet::new();
+             while let Some(d) = nested_it.advance() {
+                 nested_docs.insert(d);
+@@ -614,7 +843,7 @@ pub fn execute_segment<'a>(
+                 return Ok(Box::new(iterator::EmptyIterator::new()));
+             }
+             // 4. group 子查询 + 过滤（分数 = group）
+-            let group_it = execute_segment(seg, group, scorer_kind)?;
++            let group_it = execute_segment_impl(seg, group, scorer_kind, regex_aut)?;
+             Ok(Box::new(iterator::FilteringIterator::new(
+                 group_it, group_ok,
+             )))
+@@ -624,11 +853,9 @@ pub fn execute_segment<'a>(
+                 return Ok(Box::new(iterator::EmptyIterator::new()));
+             };
+             let aut = automaton::prefix_automaton(prefix);
+-            let entries = seg.terms_matching(fid, &aut)?;
+-            let metas: Vec<(Vec<u8>, TermMeta)> =
+-                entries.into_iter().map(|e| (e.term, e.meta)).collect();
++            let metas = seg.terms_matching_metas(fid, &aut)?;
+             let scorer_for = make_scorer_for(seg, fid, scorer_kind);
+-            multi::multi_term_union(seg, metas, scorer_for, fid)
++            multi::multi_term_union_metas(seg, metas, scorer_for, fid)
+         }
+         Query::Wildcard { field, pattern } => {
+             let Some(fid) = seg.meta().field_by_name(field).map(|f| f.id) else {
+@@ -639,11 +866,9 @@ pub fn execute_segment<'a>(
+                     "wildcard pattern > 64 bytes".into(),
+                 ));
+             };
+-            let entries = seg.terms_matching(fid, &aut)?;
+-            let metas: Vec<(Vec<u8>, TermMeta)> =
+-                entries.into_iter().map(|e| (e.term, e.meta)).collect();
++            let metas = seg.terms_matching_metas(fid, &aut)?;
+             let scorer_for = make_scorer_for(seg, fid, scorer_kind);
+-            multi::multi_term_union(seg, metas, scorer_for, fid)
++            multi::multi_term_union_metas(seg, metas, scorer_for, fid)
+         }
+         Query::Fuzzy {
+             field,
+@@ -655,28 +880,30 @@ pub fn execute_segment<'a>(
+             };
+             let term_str = String::from_utf8_lossy(term).into_owned();
+             let aut = automaton::FuzzyAutomaton::new(&term_str, *max_edits);
+-            let entries = seg.terms_matching(fid, &aut)?;
+-            let metas: Vec<(Vec<u8>, TermMeta)> =
+-                entries.into_iter().map(|e| (e.term, e.meta)).collect();
++            let metas = seg.terms_matching_metas(fid, &aut)?;
+             let scorer_for = make_scorer_for(seg, fid, scorer_kind);
+-            multi::multi_term_union(seg, metas, scorer_for, fid)
++            multi::multi_term_union_metas(seg, metas, scorer_for, fid)
+         }
+         Query::Regex { field, pattern } => {
+             let Some(fid) = seg.meta().field_by_name(field).map(|f| f.id) else {
+                 return Ok(Box::new(iterator::EmptyIterator::new()));
+             };
+-            // prepare 已校验 UTF-8 与可编译；此处再编译一次（PreparedQuery
+-            // 为段无关克隆，不缓存 DFA——多段场景重复编译仅耗 CPU，M9 限制）
+-            let pat = std::str::from_utf8(pattern).map_err(|_| {
+-                ScrutariError::InvalidArgument("regex pattern must be valid UTF-8".into())
+-            })?;
+-            let aut =
+-                automaton::RegexAutomaton::new(pat).map_err(ScrutariError::InvalidArgument)?;
+-            let entries = seg.terms_matching(fid, &aut)?;
+-            let metas: Vec<(Vec<u8>, TermMeta)> =
+-                entries.into_iter().map(|e| (e.term, e.meta)).collect();
++            // P9：优先复用 prepare 缓存的自动机；无缓存时现场编译
++            let compiled;
++            let aut = match regex_aut {
++                Some(a) => a,
++                None => {
++                    let pat = std::str::from_utf8(pattern).map_err(|_| {
++                        ScrutariError::InvalidArgument("regex pattern must be valid UTF-8".into())
++                    })?;
++                    compiled = automaton::RegexAutomaton::new(pat)
++                        .map_err(ScrutariError::InvalidArgument)?;
++                    &compiled
++                }
++            };
++            let metas = seg.terms_matching_metas(fid, aut)?;
+             let scorer_for = make_scorer_for(seg, fid, scorer_kind);
+-            multi::multi_term_union(seg, metas, scorer_for, fid)
++            multi::multi_term_union_metas(seg, metas, scorer_for, fid)
+         }
+         Query::Range {
+             field,
+@@ -750,7 +977,7 @@ pub fn execute_segment<'a>(
+                 return Ok(Box::new(iterator::EmptyIterator::new()));
+             }
+             if terms.len() == 1 {
+-                return execute_segment(
++                return execute_segment_impl(
+                     seg,
+                     &Query::Term {
+                         field: field.clone(),
+@@ -758,6 +985,7 @@ pub fn execute_segment<'a>(
+                         boost: 1.0,
+                     },
+                     scorer_kind,
++                    regex_aut,
+                 );
+             }
+             let Some(fid) = seg.meta().field_by_name(field).map(|f| f.id) else {
+@@ -770,23 +998,36 @@ pub fn execute_segment<'a>(
+                 };
+                 metas.push(m);
+             }
++            // P12：lead 取 docs_count 最小的词（最少文档迭代；原固定首词，首词
++            // 高频时 lead 文档量巨大），follower 记录相对 lead 的词位偏移 delta。
++            let mut lead_idx = 0usize;
++            for (i, m) in metas.iter().enumerate() {
++                if m.docs_count < metas[lead_idx].docs_count {
++                    lead_idx = i;
++                }
++            }
+             let lead = TermLeaf::new(
+                 seg,
+                 fid,
+-                metas[0],
+-                make_scorer_for(seg, fid, scorer_kind)(fid, &metas[0]),
++                metas[lead_idx],
++                make_scorer_for(seg, fid, scorer_kind)(fid, &metas[lead_idx]),
+                 true,
+             );
+-            let mut followers: Vec<Box<dyn DocIterator + Send>> =
+-                Vec::with_capacity(metas.len() - 1);
+-            for m in &metas[1..] {
+-                followers.push(Box::new(TermLeaf::new(
+-                    seg,
+-                    fid,
+-                    *m,
+-                    make_scorer_for(seg, fid, scorer_kind)(fid, m),
+-                    true,
+-                )));
++            let mut followers: Vec<(TermLeaf<'a>, i32)> = Vec::with_capacity(metas.len() - 1);
++            for (i, m) in metas.iter().enumerate() {
++                if i == lead_idx {
++                    continue;
++                }
++                followers.push((
++                    TermLeaf::new(
++                        seg,
++                        fid,
++                        *m,
++                        make_scorer_for(seg, fid, scorer_kind)(fid, m),
++                        true,
++                    ),
++                    i as i32 - lead_idx as i32,
++                ));
+             }
+             // M10d：phrase 评分上下文预计算（此前每 doc 重建 TermScorer：
+             // field_stats + ln()；语义 = docs_with_term 取 docs_with_field）
+diff --git a/crates/scrutari/src/search/multi.rs b/crates/scrutari/src/search/multi.rs
+index 92d0223..43c81de 100644
+--- a/crates/scrutari/src/search/multi.rs
++++ b/crates/scrutari/src/search/multi.rs
+@@ -6,9 +6,41 @@ use crate::error::Result;
+ use crate::formats::fastfield::{FFType, FastFieldReader, FF_BLOCK};
+ use crate::formats::terms::TermMeta;
+ use crate::index::segment_reader::SegmentReader;
+-use crate::search::iterator::{Disjunction, DocId, DocIterator, EmptyIterator, TermLeaf};
++use crate::search::iterator::{DocId, DocIterator, EmptyIterator, TermLeaf, TermUnion};
+ use crate::search::scorer::{ScorerKind, BM25_B, BM25_K1};
+ 
++/// P3 原型：u64 键的轻量 hasher（替代 SipHash，perf 中 hash 占 ~11%）。
++#[derive(Default, Clone, Copy)]
++struct U64Build;
++
++#[derive(Default)]
++struct U64Hash(u64);
++
++impl std::hash::Hasher for U64Hash {
++    fn write_u64(&mut self, i: u64) {
++        self.0 = i;
++    }
++    fn write(&mut self, bytes: &[u8]) {
++        let mut h = 0xcbf2_9ce4_8422_2325u64;
++        for &b in bytes {
++            h ^= b as u64;
++            h = h.wrapping_mul(0x100_0000_01b3);
++        }
++        self.0 = h;
++    }
++    fn finish(&self) -> u64 {
++        let x = self.0 ^ (self.0 >> 32);
++        x.wrapping_mul(0x9E37_79B9_7F4A_7C15)
++    }
++}
++
++impl std::hash::BuildHasher for U64Build {
++    type Hasher = U64Hash;
++    fn build_hasher(&self) -> U64Hash {
++        U64Hash(0)
++    }
++}
++
+ /// 数值 range 界（ff fastpath；I64 列用 zvlong 解码、F64 列用 zvfloat）。
+ #[derive(Debug, Clone, Copy)]
+ enum RangeBound {
+@@ -27,18 +59,20 @@ pub struct FfRangeIterator<'a> {
+     seg: &'a SegmentReader,
+     ff: &'a FastFieldReader,
+     ff_type: FFType,
+-    fid: u32,
+     lo: Option<RangeBound>,
+     hi: Option<RangeBound>,
+     include_low: bool,
+     include_high: bool,
+     scorer_kind: ScorerKind,
+-    boost: f32,
+     avg_len_inv: f32,
+-    docs_with_field: f32,
+-    /// M10f：value(raw u64) → docs_count（原 Vec<u8> 键每 doc to_vec 分配 +
+-    /// memcmp 是 range_wide 第一热点 perf 15%+11%；ff 值本身即 u64）。
+-    idf_map: std::collections::HashMap<u64, u32>,
++    /// P6：预计算 per-value 打分权重（Bm25: idf*(k1+1)；TfIdf: idf）——
++    /// 原实现每 doc 做一次 ln() + HashMap 查 docs_count。
++    /// P3 原型：快速 u64 hasher 替代 SipHash（perf：hash ~11%）。
++    idf_map: std::collections::HashMap<u64, f32, U64Build>,
++    /// 查不到 value 时的防御性权重（docs_count=1 的旧语义）。
++    fallback_w: f32,
++    /// P6：直读 norm 切片（免 seg.norm() 每 doc 开销）。
++    norms: Option<&'a [u8]>,
+     block: usize,
+     /// 下一个待加载块（advance 用；初始 0 → 块 0 先加载）。
+     next_block: usize,
+@@ -105,20 +139,24 @@ impl<'a> FfRangeIterator<'a> {
+         match self.scorer_kind {
+             ScorerKind::None => 0.0,
+             ScorerKind::Bm25 | ScorerKind::TfIdf => {
+-                // M10f：raw u64 直接查（原 Vec<u8> 键 → to_vec 分配 + memcmp）
+-                let n = self.idf_map.get(&raw).copied().unwrap_or(1) as f32;
+-                let nf = self.docs_with_field.max(1.0);
+-                let idf = (1.0 + (nf - n + 0.5) / (n + 0.5)).ln();
+-                let len = match self.seg.norm(self.fid, doc) {
+-                    Ok(Some(v)) if v > 0 => v as f32,
+-                    _ => 1.0,
++                // P6：权重已预计算（含 idf/bm25 常数/boost），每 doc 只剩一次乘除
++                let w = match self.idf_map.get(&raw) {
++                    Some(&w) => w,
++                    None => self.fallback_w,
++                };
++                let len = match self.norms {
++                    Some(s) => match s.get(doc as usize) {
++                        Some(&v) if v > 0 => v as f32,
++                        _ => 1.0,
++                    },
++                    None => 1.0,
+                 };
+                 match self.scorer_kind {
+                     ScorerKind::Bm25 => {
+                         let norm_term = 1.0 - BM25_B + BM25_B * len * self.avg_len_inv;
+-                        self.boost * idf * (1.0 * (BM25_K1 + 1.0)) / (1.0 + BM25_K1 * norm_term)
++                        w / (1.0 + BM25_K1 * norm_term)
+                     }
+-                    _ => self.boost * 1.0f32.sqrt() * idf / len.max(1.0).sqrt(),
++                    _ => w / len.max(1.0).sqrt(),
+                 }
+             }
+         }
+@@ -262,11 +300,15 @@ pub fn ff_range_fastpath<'a>(
+         },
+         None => None,
+     };
+-    // FST range 扫描：freq=1 守卫 + value→docs_count 映射（块缓存）
+-    let prefix = field_id.to_be_bytes().to_vec();
+-    let mut builder = seg.fst_range_ge(prefix.clone());
++    // P6：顺序扫描 term 块替代 FST 逐 key 流（perf：fst Stream::next 15.6% +
++    // find_meta 7.2%）；块解码零 per-term 分配（visit_block + 复用缓冲）。
++    let prefix = field_id.to_be_bytes();
++    let low_raw: Option<&[u8]> = low;
++    let high_raw: Option<&[u8]> = high;
++    // FST 仅一次定位 range 起点所在 term 块
++    let mut builder = seg.fst_range_ge(prefix.to_vec());
+     if let Some(lb) = low {
+-        let mut key = prefix.clone();
++        let mut key = prefix.to_vec();
+         key.extend_from_slice(lb);
+         builder = if include_low {
+             builder.ge(key)
+@@ -274,64 +316,146 @@ pub fn ff_range_fastpath<'a>(
+             builder.gt(key)
+         };
+     }
+-    if let Some(hb) = high {
+-        let mut key = prefix.clone();
+-        key.extend_from_slice(hb);
+-        builder = if include_high {
+-            builder.le(key)
+-        } else {
+-            builder.lt(key)
+-        };
+-    }
+-    // M10f：idf_map 键 = ff raw u64（term 键字节解码回 raw；零分配查找）。
+-    // 语义不变式：raw = zigzag_encode(zvlong 解码) / f64 bits（与
+-    // term_bytes_of 逆变换一致）。
+-    let mut idf_map = std::collections::HashMap::new();
+-    let mut cache = crate::index::segment_reader::TermsBlockCache::new();
+-    let mut stream = builder.into_stream();
+-    while let Some((key, block_idx)) = stream.next() {
+-        if !key.starts_with(&prefix) {
+-            break;
+-        }
+-        if let Some(e) = cache.find(seg, block_idx as usize, &key[prefix.len()..])? {
+-            if e.meta.freq_sum != e.meta.docs_count as u64 {
+-                return Ok(None); // freq>1 → 回退 term 路径（保打分精确）
++    let start_block = {
++        let mut stream = builder.into_stream();
++        match stream.next() {
++            Some((key, block_idx)) if key.starts_with(&prefix) => {
++                let in_hi = match high_raw {
++                    None => true,
++                    Some(hb) => {
++                        let term = &key[prefix.len()..];
++                        if include_high {
++                            term <= hb
++                        } else {
++                            term < hb
++                        }
++                    }
++                };
++                if in_hi {
++                    Some(block_idx as usize)
++                } else {
++                    None
++                }
+             }
+-            let vb = &key[prefix.len()..];
+-            let raw = match ff_type {
+-                FFType::I64 => match vb.try_into().ok() {
+-                    Some(b) => crate::common::varint::zigzag_encode(decode_zvlong_be(b)),
+-                    None => return Ok(None), // 键长异常 → 回退 term 路径
+-                },
+-                FFType::F64 => match vb.try_into().ok() {
+-                    Some(b) => decode_zvfloat_be(b).to_bits(),
+-                    None => return Ok(None), // 键长异常 → 回退 term 路径
+-                },
+-                _ => continue,
+-            };
+-            idf_map.insert(raw, e.meta.docs_count);
++            _ => None,
+         }
+-    }
++    };
+     let (docs_with_field, total_term_freq) = seg.field_stats(field_id);
+     let avg = if docs_with_field > 0 {
+         total_term_freq as f32 / docs_with_field as f32
+     } else {
+         1.0
+     };
++    // P6：预计算 per-value 打分权重（Bm25: idf*(k1+1)；TfIdf: idf）
++    let nf = docs_with_field.max(1) as f32;
++    let weight_for = |docs_count: u32| -> f32 {
++        let n = docs_count as f32;
++        let idf = (1.0 + (nf - n + 0.5) / (n + 0.5)).ln();
++        match scorer_kind {
++            ScorerKind::Bm25 => idf * (BM25_K1 + 1.0),
++            ScorerKind::TfIdf => idf,
++            ScorerKind::None => 0.0,
++        }
++    };
++    let fallback_w = weight_for(1);
++    // P6：idf_map 预估容量（整数界间距可给上界；避免多次 rehash）
++    let mut cap = (ff.doc_count() as usize).min(1 << 17);
++    match (lo, hi) {
++        (Some(RangeBound::I64(l)), Some(RangeBound::I64(h))) => {
++            if h >= l {
++                let span = (h as i128 - l as i128 + 1).min(usize::MAX as i128) as usize;
++                cap = cap.min(span);
++            }
++        }
++        (Some(RangeBound::I64(_)), _) | (_, Some(RangeBound::I64(_))) => {
++            cap = cap.min(1 << 15);
++        }
++        _ => cap = cap.min(4096),
++    }
++    let mut idf_map =
++        std::collections::HashMap::<u64, f32, U64Build>::with_capacity_and_hasher(
++            cap.max(8),
++            U64Build,
++        );
++    if let Some(sb) = start_block {
++        let mut data: Vec<u8> = Vec::new();
++        let mut term_buf: Vec<u8> = Vec::new();
++        let nb = seg.terms_num_blocks();
++        let mut bidx = sb;
++        while bidx < nb {
++            seg.terms_read_block(bidx, &mut data)?;
++            if data.len() < 8
++                || u32::from_le_bytes([data[0], data[1], data[2], data[3]]) != field_id
++            {
++                break; // 块按 field 分组连续 → 离开本字段即止
++            }
++            let mut stop = false;
++            let mut fallback = false;
++            crate::formats::terms::visit_block(&data, &mut term_buf, |term, meta| {
++                if stop {
++                    return;
++                }
++                if let Some(lb) = low_raw {
++                    let below = if include_low { term < lb } else { term <= lb };
++                    if below {
++                        return;
++                    }
++                }
++                if let Some(hb) = high_raw {
++                    let above = if include_high { term > hb } else { term >= hb };
++                    if above {
++                        stop = true;
++                        return;
++                    }
++                }
++                if meta.freq_sum != meta.docs_count as u64 {
++                    fallback = true; // freq>1 → 回退 term 路径（保打分精确）
++                    stop = true;
++                    return;
++                }
++                let raw = match ff_type {
++                    FFType::I64 => match term.try_into().ok() {
++                        Some(b) => crate::common::varint::zigzag_encode(decode_zvlong_be(b)),
++                        None => {
++                            fallback = true;
++                            stop = true;
++                            return;
++                        }
++                    },
++                    FFType::F64 => match term.try_into().ok() {
++                        Some(b) => decode_zvfloat_be(b).to_bits(),
++                        None => {
++                            fallback = true;
++                            stop = true;
++                            return;
++                        }
++                    },
++                    _ => return,
++                };
++                idf_map.insert(raw, weight_for(meta.docs_count));
++            })?;
++            if fallback {
++                return Ok(None);
++            }
++            if stop {
++                break;
++            }
++            bidx += 1;
++        }
++    }
+     Ok(Some(Box::new(FfRangeIterator {
+         seg,
+         ff,
+         ff_type,
+-        fid: field_id,
+         lo,
+         hi,
+         include_low,
+         include_high,
+         scorer_kind,
+-        boost: 1.0,
+         avg_len_inv: 1.0 / avg.max(1.0),
+-        docs_with_field: docs_with_field as f32,
+         idf_map,
++        fallback_w,
++        norms: seg.norm_slice(field_id),
+         block: 0,
+         in_block: 0,
+         valid: 0,
+@@ -343,24 +467,57 @@ pub fn ff_range_fastpath<'a>(
+ }
+ 
+ /// 依据 term 集合构建并集叶子（score 闭包按各 term 自身统计）。
++///
++/// P5：改为具体类型 [`TermUnion`]（去虚化叶子 + 去 Box 分配）。
+ pub fn multi_term_union<'a>(
+     seg: &'a SegmentReader,
+     entries: Vec<(Vec<u8>, TermMeta)>,
+     scorer_for: impl Fn(u32, &TermMeta) -> crate::search::scorer::TermScorerCtx<'a>,
+     field_id: u32,
+ ) -> Result<Box<dyn DocIterator + Send + 'a>> {
+-    let mut subs: Vec<Box<dyn DocIterator + Send + 'a>> = Vec::with_capacity(entries.len());
+-    for (_term, meta) in entries {
++    multi_term_union_metas(
++        seg,
++        entries.into_iter().map(|(_t, m)| m).collect(),
++        scorer_for,
++        field_id,
++    )
++}
++
++/// P5：仅 meta 的并集构建（prefix/regex/wildcard/fuzzy 路径零 term 克隆分配）。
++pub fn multi_term_union_metas<'a>(
++    seg: &'a SegmentReader,
++    metas: Vec<TermMeta>,
++    scorer_for: impl Fn(u32, &TermMeta) -> crate::search::scorer::TermScorerCtx<'a>,
++    field_id: u32,
++) -> Result<Box<dyn DocIterator + Send + 'a>> {
++    if metas.is_empty() {
++        return Ok(Box::new(EmptyIterator::new()));
++    }
++    let mut leaves = Vec::with_capacity(metas.len());
++    for meta in metas {
+         let sc = scorer_for(field_id, &meta);
+-        subs.push(Box::new(TermLeaf::new(seg, field_id, meta, sc, true)));
++        leaves.push(TermLeaf::new(seg, field_id, meta, sc, true));
+     }
+-    if subs.is_empty() {
+-        return Ok(Box::new(EmptyIterator::new()));
++    if leaves.len() == 1 {
++        return Ok(Box::new(leaves.pop().expect("one leaf")));
+     }
+-    if subs.len() == 1 {
+-        return Ok(subs.pop().expect("one sub"));
++    Ok(Box::new(TermUnion::new(leaves)))
++}
++
++/// P5：构建具体类型 TermUnion（供 search 的并集 top-k 专用路径使用；
++/// 无 Box<dyn> 包装，topk 循环可直接内联）。
++pub fn build_term_union<'a>(
++    seg: &'a SegmentReader,
++    metas: Vec<TermMeta>,
++    scorer_for: impl Fn(u32, &TermMeta) -> crate::search::scorer::TermScorerCtx<'a>,
++    field_id: u32,
++) -> TermUnion<'a> {
++    let mut leaves = Vec::with_capacity(metas.len());
++    for meta in metas {
++        let sc = scorer_for(field_id, &meta);
++        leaves.push(TermLeaf::new(seg, field_id, meta, sc, true));
+     }
+-    Ok(Box::new(Disjunction::new(subs)))
++    TermUnion::new(leaves)
+ }
+ 
+ /// range 迭代器：fst range [low, high]（字节序）+ live 过滤 + union。
+@@ -412,9 +569,18 @@ pub fn term_range_union<'a>(
+ /// phrase 迭代器：lead term 位置推进 + 后续词位置对齐（连续位置匹配）。
+ ///
+ /// phrase 频次 = 匹配的起始位置数（对齐 iresearch 合成 frequency 语义）。
++///
++/// P6：followers 去虚化（`Vec<TermLeaf>`）+ leapfrog 跳跃：follower seek 落在
++/// 前向 doc 时直接把 lead seek 过去（原实现逐个 lead.advance 追赶，稠密 lead
++/// 下每个不匹配 lead doc 都要做一次 follower seek + 位置检查）。
++///
++/// P12：lead 取 docs_count 最小的词（原固定取首词；首词是高频词时 lead 文档
++/// 迭代量巨大），各 follower 记录相对 lead 的词位偏移 delta，匹配判定按
++/// `p + delta`（offset-aware）。
+ pub struct PhraseIterator<'a> {
+     lead: TermLeaf<'a>,
+-    followers: Vec<Box<dyn DocIterator + Send + 'a>>,
++    /// 跟随词叶子 + 相对 lead 的词位偏移（绝对词位 = lead 位置 + delta）。
++    followers: Vec<(TermLeaf<'a>, i32)>,
+     phrase_freq: u32,
+     cur: Option<DocId>,
+     /// M10d：去虚化 phrase 评分上下文（预计算，freq=phrase_freq 语义不变）。
+@@ -422,10 +588,10 @@ pub struct PhraseIterator<'a> {
+ }
+ 
+ impl<'a> PhraseIterator<'a> {
+-    /// 创建短语迭代器；`followers.len()` = 词数 − 1。
++    /// 创建短语迭代器；`followers` = (词叶子, 词位偏移 delta) 列表。
+     pub fn new(
+         lead: TermLeaf<'a>,
+-        followers: Vec<Box<dyn DocIterator + Send + 'a>>,
++        followers: Vec<(TermLeaf<'a>, i32)>,
+         scorer: crate::search::scorer::TermScorerCtx<'a>,
+     ) -> Self {
+         PhraseIterator {
+@@ -442,71 +608,102 @@ impl<'a> PhraseIterator<'a> {
+         self.phrase_freq
+     }
+ 
+-    /// 检查当前 lead doc 是否短语命中；命中返回 (doc, phrase_freq)。
+-    fn check_current(&mut self) -> Option<(DocId, u32)> {
+-        let doc = self.lead.doc();
+-        if doc == u32::MAX {
+-            return None;
+-        }
+-        // followers 先各自 seek 到 lead doc（未启动态 positions 为空）
+-        for f in self.followers.iter_mut() {
+-            if f.seek(doc) != Some(doc) {
++    /// 从当前 lead 位置起寻找下一个短语命中（lead 须已定位；失败返回 None）。
++    fn scan(&mut self) -> Option<(DocId, u32)> {
++        loop {
++            let doc = self.lead.doc();
++            if doc == u32::MAX {
+                 return None;
+             }
+-        }
+-        // M10：零分配——positions() 在 seek/advance 后返回的是已解码块内
+-        // 切片，直接使用（此前每候选 + 每 lead 位置 × 每 follower 各做一次
+-        // to_vec 堆分配；perf 实证 decode_next_block 25% + 分配内联）。
+-        let lead_positions: &[u32] = self.lead.positions().unwrap_or(&[]);
+-        let mut matched_starts = 0u32;
+-        for &p in lead_positions {
+-            let mut all = true;
+-            for (i, f) in self.followers.iter_mut().enumerate() {
+-                let want = p + i as u32 + 1;
+-                let positions = f.positions().unwrap_or(&[]);
+-                if !positions.contains(&want) {
+-                    all = false;
+-                    break;
++            // followers 先各自 seek 到 lead doc；若某个越过 doc → lead 跳跃追赶
++            let mut jump: Option<DocId> = None;
++            for (f, _) in self.followers.iter_mut() {
++                match f.seek(doc) {
++                    Some(d) if d == doc => {}
++                    Some(d) => {
++                        jump = Some(d);
++                        break;
++                    }
++                    None => return None,
+                 }
+             }
+-            if all {
+-                matched_starts += 1;
++            if let Some(d) = jump {
++                if self.lead.seek(d).is_none() {
++                    return None;
++                }
++                continue;
++            }
++            // M10：零分配——positions() 返回已解码块内切片，直接使用。
++            // P12：offset-aware 匹配（lead 位置 + delta = 该词应有的位置）。
++            let matched_starts = {
++                let lead_positions: &[u32] = self.lead.positions().unwrap_or(&[]);
++                let mut cnt = 0u32;
++                for &p in lead_positions {
++                    let mut all = true;
++                    for (f, delta) in self.followers.iter_mut() {
++                        let want_i = p as i64 + *delta as i64;
++                        if want_i < 0 {
++                            all = false;
++                            break;
++                        }
++                        let positions = f.positions().unwrap_or(&[]);
++                        if !positions.contains(&(want_i as u32)) {
++                            all = false;
++                            break;
++                        }
++                    }
++                    if all {
++                        cnt += 1;
++                    }
++                }
++                cnt
++            };
++            if matched_starts > 0 {
++                return Some((doc, matched_starts));
++            }
++            // 未命中：lead 前进一个 doc 继续
++            if self.lead.advance().is_none() {
++                return None;
+             }
+         }
+-        if matched_starts == 0 {
+-            return None;
+-        }
+-        Some((doc, matched_starts))
+     }
+ }
+ 
+ impl<'a> DocIterator for PhraseIterator<'a> {
+     fn advance(&mut self) -> Option<DocId> {
+-        loop {
+-            let doc = self.lead.advance()?;
+-            self.cur = Some(doc);
+-            if let Some((doc, freq)) = self.check_current() {
++        if self.lead.advance().is_none() {
++            self.cur = None;
++            return None;
++        }
++        match self.scan() {
++            Some((doc, freq)) => {
+                 self.phrase_freq = freq;
+                 self.cur = Some(doc);
+-                return Some(doc);
++                Some(doc)
++            }
++            None => {
++                self.cur = None;
++                None
+             }
+         }
+     }
+ 
+     fn seek(&mut self, target: DocId) -> Option<DocId> {
+-        // 先使 lead 落位，再走标准匹配循环
+         if self.lead.seek(target).is_none() {
+             self.cur = None;
+             return None;
+         }
+-        let doc = self.lead.doc();
+-        self.cur = Some(doc);
+-        if let Some((doc, freq)) = self.check_current() {
+-            self.phrase_freq = freq;
+-            self.cur = Some(doc);
+-            return Some(doc);
++        match self.scan() {
++            Some((doc, freq)) => {
++                self.phrase_freq = freq;
++                self.cur = Some(doc);
++                Some(doc)
++            }
++            None => {
++                self.cur = None;
++                None
++            }
+         }
+-        self.advance()
+     }
+ 
+     fn doc(&self) -> DocId {
+diff --git a/crates/scrutari/src/search/scorer.rs b/crates/scrutari/src/search/scorer.rs
+index c35e614..0b14a0a 100644
+--- a/crates/scrutari/src/search/scorer.rs
++++ b/crates/scrutari/src/search/scorer.rs
+@@ -177,6 +177,23 @@ impl<'a> TermScorerCtx<'a> {
+         self.idf * (BM25_K1 + 1.0) * self.boost
+     }
+ 
++    /// P9 block-max：单块分数上界 `boost·idf·core(max_freq, min_len)`（与
++    /// [`block_ub_of`](Self::block_ub_of) 逐位一致；并集 block-max WAND 热路径
++    /// 直接调用，免闭包间接跳转）。
++    #[inline]
++    pub fn block_ub(&self, max_freq: u32, min_len: u32) -> f32 {
++        let f = max_freq as f32;
++        let len = (min_len as f32).max(1.0);
++        match self.kind {
++            ScorerKind::None => 0.0,
++            ScorerKind::Bm25 => {
++                let nt = 1.0 - BM25_B + BM25_B * len * self.avg_len_inv;
++                self.boost * self.idf * (f * (BM25_K1 + 1.0)) / (f + BM25_K1 * nt)
++            }
++            ScorerKind::TfIdf => self.boost * self.idf * f.sqrt() / len.max(1.0).sqrt(),
++        }
++    }
++
+     /// M10 block-max：块分数上界闭包 `ub(max_freq, min_len)`——
+     /// `boost·idf·core(f, len)`（core 对 f 单调增、对 len 单调减 →
+     /// 块内任何 doc 分数 ≤ ub，严格）。供 skip 块剪枝（postings 层经
+diff --git a/crates/scrutari/src/search/wand.rs b/crates/scrutari/src/search/wand.rs
+index 69b400e..dae3414 100644
+--- a/crates/scrutari/src/search/wand.rs
++++ b/crates/scrutari/src/search/wand.rs
+@@ -176,14 +176,25 @@ pub fn wand_search(
+ }
+ 
+ /// 单段 WAND 主循环：返回 (score, doc) Top-K。
++///
++/// P4 原型：`slots` 持有迭代器本体，`order` 仅保存按下标排序（u32），
++/// 避免每轮按 doc 排序搬运大的 `(TermLeaf, f32)`（原实现 sort+memmove 占 ~54%）。
+ fn wand_segment<'a>(
+     seg: &'a SegmentReader,
+     field_id: u32,
+     terms: &[WandTerm],
+     k: usize,
+ ) -> Result<Vec<(f32, u32)>> {
+-    // 构建叶子迭代器（live 过滤）+ 各自上界
+-    let mut es: Vec<(TermLeaf<'a>, f32)> = Vec::with_capacity(terms.len());
++    /// 有序槽位（12 字节热数据）：pivot 扫描/候选选择只触碰本数组；
++    /// TermLeaf 本体按 idx 间接访问，只在 advance/seek/score 时触碰。
++    #[derive(Clone, Copy)]
++    struct Ent {
++        idx: u32,
++        doc: u32,
++        ub: f32,
++    }
++    let mut slots: Vec<TermLeaf<'a>> = Vec::with_capacity(terms.len());
++    let mut ents: Vec<Ent> = Vec::with_capacity(terms.len());
+     for t in terms {
+         let Some(meta) = seg.term_info(field_id, &t.term)? else {
+             continue;
+@@ -198,66 +209,269 @@ fn wand_segment<'a>(
+         let ub = sc.upper_bound();
+         let mut it = TermLeaf::new(seg, field_id, meta, sc, true);
+         it.advance();
+-        if it.doc() != u32::MAX {
+-            es.push((it, ub));
++        let doc = it.doc();
++        if doc != u32::MAX {
++            let idx = slots.len() as u32;
++            slots.push(it);
++            ents.push(Ent { idx, doc, ub });
+         }
+     }
++    ents.sort_by_key(|e| e.doc);
+     let mut topk = TopK::new(k);
++    let mut scratch: Vec<Ent> = Vec::with_capacity(ents.len());
+     loop {
+-        // 丢弃耗尽迭代器并按 curDoc 排序
+-        es.retain(|(it, _)| it.doc() != u32::MAX);
+-        if es.is_empty() {
++        if ents.is_empty() {
+             break;
+         }
+-        es.sort_by_key(|(it, _)| it.doc());
+-        // 经典 WAND：从头累加 UB 找首个前缀和 ≥ θ 的 pivot。
+-        // 前缀最小性（Σ_{i<p} UB < θ）保证 pivot 之前的 doc 分数必 < θ，
+-        // 候选 seek 跳过这些 doc 是安全的（后缀累加无此保证，会丢文档）。
+         let theta = topk.theta();
+         let mut acc = 0.0f32;
+-        let mut pivot = None;
+-        for (i, (_, ub)) in es.iter().enumerate() {
+-            acc += *ub;
++        let mut p = None;
++        for (pos, e) in ents.iter().enumerate() {
++            acc += e.ub;
+             if acc >= theta {
+-                pivot = Some(i);
++                p = Some(pos);
+                 break;
+             }
+         }
+-        let Some(p) = pivot else { break };
+-        let pivot_doc = es[p].0.doc();
+-        if pivot_doc == u32::MAX {
+-            break;
+-        }
+-        // pivot doc 处迭代器是否齐备（[0..=p] 全部位于 pivot_doc）
+-        let all_at_pivot = es[..=p].iter().all(|(it, _)| it.doc() == pivot_doc);
+-        if all_at_pivot {
+-            // 打分：所有位于 pivot_doc 的迭代器（含 i>p 的同 doc 者）求和
+-            let score: f32 = es
+-                .iter()
+-                .filter(|(it, _)| it.doc() == pivot_doc)
+-                .map(|(it, _)| it.score())
+-                .sum();
++        let Some(p) = p else { break };
++        let pivot_doc = ents[p].doc;
++        // 有序性：ents[0].doc == pivot_doc ⇔ ents[..=p] 全部位于 pivot_doc
++        if ents[0].doc == pivot_doc {
++            // 位于 pivot_doc 的条目是 ents 的前缀（含 i>p 的同 doc 者）
++            let mut m = 1usize;
++            while m < ents.len() && ents[m].doc == pivot_doc {
++                m += 1;
++            }
++            let mut score = 0.0f32;
++            for e in &ents[..m] {
++                score += slots[e.idx as usize].score();
++            }
+             topk.push(score, pivot_doc);
+-            for (it, _) in es.iter_mut() {
+-                if it.doc() == pivot_doc {
+-                    it.advance();
++            // 推进前缀 m 个迭代器并重新插入有序 ents（复用 scratch 避免每轮分配）
++            scratch.clear();
++            scratch.extend(ents.drain(..m));
++            while let Some(mut e) = scratch.pop() {
++                let it = &mut slots[e.idx as usize];
++                it.advance();
++                e.doc = it.doc();
++                if e.doc == u32::MAX {
++                    continue;
+                 }
++                let pos = ents.partition_point(|x| x.doc <= e.doc);
++                ents.insert(pos, e);
+             }
+         } else {
+             // curDoc < pivot 中上界最大者 seek 到 pivot
+-            let cand = es[..=p]
+-                .iter_mut()
+-                .filter(|(it, _)| it.doc() < pivot_doc)
+-                .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+-            match cand {
+-                Some((it, _)) => {
+-                    it.seek(pivot_doc);
++            let mut best: Option<(usize, Ent)> = None;
++            for (pos, e) in ents[..=p].iter().enumerate() {
++                if e.doc < pivot_doc && best.map(|(_, b)| e.ub >= b.ub).unwrap_or(true) {
++                    best = Some((pos, *e));
++                }
++            }
++            if let Some((pos, mut e)) = best {
++                let it = &mut slots[e.idx as usize];
++                it.seek(pivot_doc);
++                e.doc = it.doc();
++                ents.remove(pos);
++                if e.doc != u32::MAX {
++                    let new_pos = ents.partition_point(|x| x.doc <= e.doc);
++                    ents.insert(new_pos, e);
+                 }
+-                None => {
+-                    es[0].0.advance();
++            } else {
++                // 理论上不可达（ents[0].doc < pivot_doc 时必有候选）；保守推进首个
++                let mut e = ents.remove(0);
++                let it = &mut slots[e.idx as usize];
++                it.advance();
++                e.doc = it.doc();
++                if e.doc != u32::MAX {
++                    let new_pos = ents.partition_point(|x| x.doc <= e.doc);
++                    ents.insert(new_pos, e);
+                 }
+             }
+         }
+     }
+     Ok(topk.into_vec())
+ }
++
++/// P9：并集 block-max WAND（BMW 剪枝的简化安全版）。
++///
++/// 输入为已构造的并集叶子（同段、BM25）；返回与「全量并集 + TopK」完全一致
++/// 的 per-segment TopK（(score desc, doc asc) 平局规则）。
++///
++/// 正确性：
++/// - 每个叶子维护当前块的 `(块末 doc, 块分数上界 ub)`（ub ≥ 块内任意 doc 实际分）；
++/// - 叶子按 cur doc 升序排列；设窗口 `w = min(各叶块末 doc)`。任意 `doc ≤ w`
++///   命中某叶 `i`（`cur_i ≤ doc`）时必落在该叶当前块内（`cur_i ≥ 块首` 且
++///   `doc ≤ w ≤ blk_last_i`），故该叶贡献 ≤ `ub_i`；
++/// - pivot（前缀 Σub 首次 ≥ θ）之前的所有 doc 贡献 ≤ Σ前缀 ub < θ，可跳过；
++///   若所有 `cur ≤ w` 的叶子前缀和都 < θ，则整个 `≤ w` 区间不可达，整体 seek 到 w+1；
++/// - emit 时若命中叶子的 Σub ≤ θ 则实际分 ≤ θ，跳过打分/入堆（剩余 doc 更大，
++///   平局亦不能入堆）。
++pub(crate) fn union_wand_topk<'a>(leaves: Vec<TermLeaf<'a>>, k: usize) -> Vec<(f32, u32)> {
++    #[derive(Clone, Copy)]
++    struct Ent {
++        idx: u32,
++        doc: u32,
++        ub: f32,
++        blk_last: u32,
++    }
++    let mut slots: Vec<TermLeaf<'a>> = Vec::with_capacity(leaves.len());
++    let mut ents: Vec<Ent> = Vec::with_capacity(leaves.len());
++    for mut leaf in leaves {
++        if leaf.advance().is_none() {
++            continue;
++        }
++        let (blk_last, ub) = leaf.block_bounds();
++        let idx = slots.len() as u32;
++        ents.push(Ent {
++            idx,
++            doc: leaf.doc(),
++            ub,
++            blk_last,
++        });
++        slots.push(leaf);
++    }
++    ents.sort_by_key(|e| e.doc);
++    let mut topk = TopK::new(k);
++    let mut scratch: Vec<Ent> = Vec::with_capacity(ents.len());
++    while !ents.is_empty() {
++        let theta = topk.theta();
++        // 窗口：各叶当前块末 doc 的最小值
++        let mut w = u32::MAX;
++        for e in &ents {
++            if e.blk_last < w {
++                w = e.blk_last;
++            }
++        }
++        // pivot：按 cur doc 升序累加块上界，首个 ≥ θ 的位置（仅统计 cur ≤ w）
++        let mut acc = 0.0f32;
++        let mut p = None;
++        for (i, e) in ents.iter().enumerate() {
++            if e.doc > w {
++                break;
++            }
++            acc += e.ub;
++            if acc >= theta {
++                p = Some(i);
++                break;
++            }
++        }
++        let Some(p) = p else {
++            // cur ≤ w 的前缀和 < θ：区间 [min_cur, w] 无 doc 可达 θ
++            if w == u32::MAX {
++                break; // 全部叶子为单块且全局上界和 < θ：剩余不可达
++            }
++            let target = w + 1;
++            let cut = ents.partition_point(|e| e.doc <= w);
++            scratch.clear();
++            scratch.extend(ents.drain(..cut));
++            while let Some(mut e) = scratch.pop() {
++                let leaf = &mut slots[e.idx as usize];
++                if leaf.seek(target).is_some() {
++                    let (blk_last, ub) = leaf.block_bounds();
++                    e.doc = leaf.doc();
++                    e.blk_last = blk_last;
++                    e.ub = ub;
++                    let pos = ents.partition_point(|x| x.doc <= e.doc);
++                    ents.insert(pos, e);
++                }
++            }
++            continue;
++        };
++        let pivot_doc = ents[p].doc;
++        if ents[0].doc == pivot_doc {
++            // 所有位于 pivot_doc 的叶子构成前缀 ents[..m]
++            let mut m = 1usize;
++            while m < ents.len() && ents[m].doc == pivot_doc {
++                m += 1;
++            }
++            let mut ub_sum = 0.0f32;
++            for e in &ents[..m] {
++                ub_sum += e.ub;
++            }
++            if ub_sum > theta || theta <= 0.0 {
++                let mut score = 0.0f32;
++                for e in &ents[..m] {
++                    score += slots[e.idx as usize].score();
++                }
++                topk.push(score, pivot_doc);
++            }
++            // 推进命中叶子并重排
++            scratch.clear();
++            scratch.extend(ents.drain(..m));
++            while let Some(mut e) = scratch.pop() {
++                let leaf = &mut slots[e.idx as usize];
++                if leaf.advance().is_some() {
++                    let (blk_last, ub) = leaf.block_bounds();
++                    e.doc = leaf.doc();
++                    e.blk_last = blk_last;
++                    e.ub = ub;
++                    let pos = ents.partition_point(|x| x.doc <= e.doc);
++                    ents.insert(pos, e);
++                }
++            }
++        } else {
++            // ents[0].doc < pivot_doc：前缀中块上界最大者 seek 到 pivot_doc
++            let mut best_pos = 0usize;
++            let mut best_ub = f32::NEG_INFINITY;
++            for (i, e) in ents[..=p].iter().enumerate() {
++                if e.doc < pivot_doc && e.ub > best_ub {
++                    best_ub = e.ub;
++                    best_pos = i;
++                }
++            }
++            let mut e = ents.remove(best_pos);
++            let leaf = &mut slots[e.idx as usize];
++            if leaf.seek(pivot_doc).is_some() {
++                let (blk_last, ub) = leaf.block_bounds();
++                e.doc = leaf.doc();
++                e.blk_last = blk_last;
++                e.ub = ub;
++                let pos = ents.partition_point(|x| x.doc <= e.doc);
++                ents.insert(pos, e);
++            }
++        }
++    }
++    topk.into_vec()
++}
++
++/// P9：单叶 top-k（带 block-max 整块跳过）——单 term 查询与单叶并集共用。
++///
++/// 每次入堆后取 θ，交由 [`TermLeaf::prune_to_min_score`] 按跳表条目的
++/// `(max_freq, min_len)` 块上界跳到下一个可能进堆的块；`Repositioned` 返回
++/// 的块首命中作为 pending 继续处理（不得丢失）。
++pub(crate) fn leaf_topk<'a>(
++    mut leaf: TermLeaf<'a>,
++    k: usize,
++) -> crate::error::Result<Vec<(f32, u32)>> {
++    let mut local = TopK::new(k);
++    // pending：剪枝重定位后待处理的 doc（块首命中不得丢失）
++    let mut pending: Option<u32> = None;
++    loop {
++        let doc = match pending.take() {
++            Some(d) => d,
++            None => match leaf.advance() {
++                Some(d) => d,
++                None => break,
++            },
++        };
++        let score = leaf.score();
++        local.push(score, doc);
++        let theta = local.theta();
++        if theta <= 0.0 {
++            continue; // 堆未满
++        }
++        // M10 block-max：skip 条目携带 (max_freq, min_len)，块分数上界
++        // ub = boost·idf·core(max_freq, min_len)——core 对 freq 单调增、
++        // 对 len 单调减 → ub ≥ 块内任何 doc 实际分数。ub ≤ θ 的整块
++        // 不可能进堆（score == θ 的平局 doc 因 doc 升序 tie-break——
++        // 剩余 doc 恒大于已入堆 doc——同样不可能）。可证正确且无需
++        // 任何 x/ceil/floor 数学逆推（原 M7c min_freq_for_theta 弃用）。
++        match leaf.prune_to_min_score(theta)? {
++            crate::formats::postings::SkipPrune::Continue => {}
++            crate::formats::postings::SkipPrune::Repositioned(d, _) => pending = Some(d),
++            crate::formats::postings::SkipPrune::Exhausted => break, // 本段剩余全部块 ub ≤ θ
++        }
++    }
++    Ok(local.into_vec())
++}

@@ -1,0 +1,15 @@
+
+running 1 test
+test e2e_bench::bench_numeric_100k ... [num-1000000] write: 1000000 docs in 3.429s → 291620 docs/s
+[num-1000000] storage: 71 MB (75 bytes/doc)
+[num-1000000] peak alloc (write phase): 93.4 MB
+[q] range_narrow(val 100..200)   p50=  11133.3µs  p99=  11197.9µs  min=  10994.7µs  mean=  11118.6µs  iters=100
+[q] range_medium(val 0..10000)   p50=  30733.8µs  p99=  31451.2µs  min=  30700.7µs  mean=  30797.5µs  iters=100
+[q] range_wide(val 1000..1e6)    p50=  44434.6µs  p99=  45341.4µs  min=  44365.7µs  mean=  44542.3µs  iters=100
+[q] field_exists(val)            p50=   7373.7µs  p99=   7580.2µs  min=   7365.3µs  mean=   7382.4µs  iters=100
+[q] term(flag:1)                 p50=    100.3µs  p99=    103.2µs  min=     99.1µs  mean=    100.5µs  iters=100
+[q] and(range,cat=a)             p50=  18274.6µs  p99=  18783.8µs  min=  18117.2µs  mean=  18292.2µs  iters=100
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 13 filtered out; finished in 15.90s
+

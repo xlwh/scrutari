@@ -1,0 +1,19 @@
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+     Running unittests src/lib.rs (target/release/build/scrutari-bench/01e92a80e0f76129/out/scrutari_bench-01e92a80e0f76129)
+
+running 1 test
+Q	en	term_common(body:the)	899.7	919.2	884.1	899.8	300
+Q	en	term_medium(body:people)	192.7	199.0	191.0	193.3	300
+Q	en	term_rare(body:tundra)	125.5	128.8	124.3	125.8	300
+Q	en	and(people,world)	398.3	409.7	394.3	398.9	300
+Q	en	or4(fox,dog,river,night)	1527.0	1592.4	1159.9	1495.2	300
+Q	en	phrase(quick brown)	374.3	385.0	370.2	374.8	300
+Q	en	prefix(go*)	965.9	980.2	960.3	966.5	300
+Q	en	wildcard(qu_ck)	215.3	222.5	213.3	216.0	300
+Q	en	range(num 10k..20k)	2586.5	2606.2	2578.9	2587.4	300
+Q	en	field_exists(num)	727.0	734.9	723.5	727.2	300
+Q	en	term(cat:news)	6.7	7.3	6.6	6.7	300
+test compare_bench::compare_bench ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 2.48s
+

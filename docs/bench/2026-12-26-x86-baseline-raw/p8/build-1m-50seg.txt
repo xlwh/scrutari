@@ -1,0 +1,7 @@
+
+running 1 test
+test system_bench::bench_system_open_cold ... SYS_BUILD	dir=/root/work/bench-data/idx-en-1m-50seg	n=1000000	write_s=22.000	docs_per_s=45454	segments=50
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 14 filtered out; finished in 23.41s
+

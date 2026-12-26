@@ -1,0 +1,9 @@
+
+running 1 test
+test e2e_bench::bench_numeric_100k ... [num-100000] write: 100000 docs in 0.388s → 257726 docs/s
+[num-100000] storage: 7 MB (75 bytes/doc)
+[num-100000] peak alloc (write phase): 31.5 MB
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 13 filtered out; finished in 0.41s
+

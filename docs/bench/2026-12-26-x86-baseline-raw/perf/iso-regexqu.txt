@@ -1,0 +1,12 @@
+
+running 1 test
+test e2e_bench::bench_en_100k ... [en-100000] write: 100000 docs in 2.438s → 41016 docs/s (20000-doc commits)
+[en-100000] storage: 35 MB (371 bytes/doc)
+[en-100000] peak alloc (write phase): 115.1 MB
+[q] regex(qu.*ck)                p50=    660.1µs  p99=    670.4µs  min=    651.0µs  mean=    660.5µs  iters=100
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 14 filtered out; finished in 2.66s
+
+[ perf record: Woken up 19 times to write data ]
+[ perf record: Captured and wrote 4.771 MB /root/work/scrutari-perf-results/perf/iso-regexqu.data (804 samples) ]

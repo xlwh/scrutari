@@ -1,0 +1,2 @@
+[q] or4(wand=off)                p50=   1177.9µs  p99=   1225.5µs  min=   1153.8µs  mean=   1178.5µs  iters=100
+[q] or4(wand=on)                 p50=   1227.7µs  p99=   1266.3µs  min=   1219.3µs  mean=   1230.7µs  iters=100

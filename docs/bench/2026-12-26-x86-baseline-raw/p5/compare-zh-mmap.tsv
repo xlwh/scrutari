@@ -1,0 +1,13 @@
+
+running 1 test
+test compare_bench::compare_bench ... Q	zh	term_common(body:数据)	242.3	368.7	234.2	257.2	300
+Q	zh	term_rare(body:基因组)	154.8	160.7	153.9	155.2	300
+Q	zh	probe_term(全文)	153.8	157.1	153.0	154.2	300
+Q	zh	probe_term(索引)	167.0	170.2	166.0	167.3	300
+Q	zh	probe_phrase_t(全文索引全文索引)	910.6	934.3	903.7	912.2	300
+Q	zh	or2(数据,系统)	1595.7	2476.6	1553.4	1765.2	300
+Q	zh	phrase(倒排结构)	656.1	668.1	652.5	656.8	300
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 14 filtered out; finished in 1.26s
+

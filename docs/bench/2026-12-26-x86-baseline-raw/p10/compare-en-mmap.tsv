@@ -1,0 +1,17 @@
+
+running 1 test
+test compare_bench::compare_bench ... Q	en	term_common(body:the)	473.4	727.1	460.2	488.2	300
+Q	en	term_medium(body:people)	122.5	125.5	121.6	122.7	300
+Q	en	term_rare(body:tundra)	68.9	71.2	68.6	69.1	300
+Q	en	and(people,world)	181.1	259.0	178.5	186.8	300
+Q	en	or4(fox,dog,river,night)	552.2	561.4	548.7	552.8	300
+Q	en	phrase(quick brown)	147.4	153.3	145.9	147.8	300
+Q	en	prefix(go*)	433.8	438.0	431.0	434.0	300
+Q	en	wildcard(qu_ck)	70.1	72.2	69.6	70.2	300
+Q	en	range(num 10k..20k)	554.3	569.6	548.8	555.1	300
+Q	en	field_exists(num)	0.2	0.2	0.2	0.2	300
+Q	en	term(cat:news)	4.5	5.0	4.4	4.5	300
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 14 filtered out; finished in 0.86s
+

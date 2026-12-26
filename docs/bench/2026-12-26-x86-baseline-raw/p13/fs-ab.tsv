@@ -1,0 +1,18 @@
+p12b test compare_bench::compare_bench ... Q	en	term_medium(body:people)	143.2	262.1	91.7	138.9	200
+p12b test compare_bench::compare_bench ... Q	en	term_rare(body:tundra)	84.8	153.3	54.4	85.0	200
+p12b test compare_bench::compare_bench ... Q	en	or4(fox,dog,river,night)	556.0	1001.7	548.9	581.0	200
+p12b test compare_bench::compare_bench ... Q	en	phrase(quick brown)	143.9	538.0	140.8	165.0	200
+p12b test compare_bench::compare_bench ... Q	en	prefix(go*)	479.5	670.8	449.6	486.3	200
+p12b test compare_bench::compare_bench ... Q	en	wildcard(qu_ck)	88.8	92.3	88.4	89.1	200
+p12b test compare_bench::compare_bench ... Q	zh	term_rare(body:基因组)	174.4	337.1	110.9	147.5	200
+p12b test compare_bench::compare_bench ... Q	zh	probe_phrase_t(全文索引全文索引)	888.4	948.7	878.0	896.0	200
+p12b Q	zh	phrase(倒排结构)	645.3	654.5	641.3	645.6	200
+p13 test compare_bench::compare_bench ... Q	en	term_medium(body:people)	117.5	229.1	75.3	103.1	200
+p13 test compare_bench::compare_bench ... Q	en	term_rare(body:tundra)	62.5	139.8	62.1	66.2	200
+p13 test compare_bench::compare_bench ... Q	en	or4(fox,dog,river,night)	510.3	529.8	498.4	512.1	200
+p13 test compare_bench::compare_bench ... Q	en	phrase(quick brown)	174.1	387.1	109.7	153.3	200
+p13 test compare_bench::compare_bench ... Q	en	prefix(go*)	401.7	654.0	394.9	409.6	200
+p13 test compare_bench::compare_bench ... Q	en	wildcard(qu_ck)	66.4	70.2	65.6	66.6	200
+p13 test compare_bench::compare_bench ... Q	zh	term_rare(body:基因组)	148.5	294.0	95.2	133.2	200
+p13 test compare_bench::compare_bench ... Q	zh	probe_phrase_t(全文索引全文索引)	823.6	1338.4	811.4	876.7	200
+p13 Q	zh	phrase(倒排结构)	619.8	630.3	616.8	620.0	200

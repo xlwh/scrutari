@@ -1,0 +1,6 @@
+Q	num	range_narrow(val 100..200)	453.7	476.2	444.7	456.2	300
+Q	num	range_medium(val 0..10000)	1465.6	1494.8	1453.4	1469.4	300
+Q	num	range_wide(val 1000..1e6)	2206.4	2232.4	2200.0	2207.1	300
+Q	num	field_exists(val)	0.2	0.2	0.2	0.2	300
+Q	num	term(flag:1)	5.4	5.9	5.4	5.5	300
+Q	num	and(range,cat=a)	732.7	746.0	727.7	733.4	300

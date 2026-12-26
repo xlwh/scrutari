@@ -1,0 +1,12 @@
+
+running 1 test
+test e2e_bench::bench_en_100k ... [en-100000] write: 100000 docs in 2.445s → 40895 docs/s (20000-doc commits)
+[en-100000] storage: 35 MB (371 bytes/doc)
+[en-100000] peak alloc (write phase): 115.1 MB
+[q] prefix(go*)                  p50=    922.3µs  p99=    965.6µs  min=    913.6µs  mean=    924.2µs  iters=100
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 14 filtered out; finished in 2.70s
+
+[ perf record: Woken up 18 times to write data ]
+[ perf record: Captured and wrote 4.814 MB /root/work/scrutari-perf-results/perf/iso-prefixgo.data (814 samples) ]

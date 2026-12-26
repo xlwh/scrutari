@@ -1,0 +1,14 @@
+
+running 1 test
+test e2e_bench::bench_zh_100k ... [zh-100000] write: 100000 docs in 2.266s → 44132 docs/s
+[zh-100000] storage: 22 MB (234 bytes/doc)
+[zh-100000] peak alloc (write phase): 133.1 MB
+[q] zh term_common(数据)           p50=    167.4µs  p99=    176.5µs  min=    163.7µs  mean=    167.5µs  iters=100
+[q] zh term_rare(基因组)            p50=     99.9µs  p99=    101.8µs  min=     99.4µs  mean=    100.0µs  iters=100
+[q] zh or2(wand=off)             p50=   1609.4µs  p99=   1635.5µs  min=   1599.5µs  mean=   1610.7µs  iters=100
+[q] zh or2(wand=on)              p50=   1929.0µs  p99=   1967.1µs  min=   1912.3µs  mean=   1930.1µs  iters=100
+[q] zh phrase(全文索引)              p50=    628.9µs  p99=    636.5µs  min=    622.1µs  mean=    629.1µs  iters=100
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 15 filtered out; finished in 2.79s
+

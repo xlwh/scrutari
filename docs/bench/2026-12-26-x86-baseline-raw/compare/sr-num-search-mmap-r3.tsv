@@ -1,0 +1,14 @@
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.03s
+     Running unittests src/lib.rs (target/release/build/scrutari-bench/01e92a80e0f76129/out/scrutari_bench-01e92a80e0f76129)
+
+running 1 test
+Q	num	range_narrow(val 100..200)	571.9	695.2	543.4	570.1	300
+Q	num	range_medium(val 0..10000)	2468.0	2518.4	2460.6	2470.0	300
+Q	num	range_wide(val 1000..1e6)	3706.7	3759.3	3679.3	3709.1	300
+Q	num	field_exists(val)	730.4	740.3	727.1	730.5	300
+Q	num	term(flag:1)	5.7	6.4	5.5	5.7	300
+Q	num	and(range,cat=a)	1202.5	1305.9	1196.7	1210.4	300
+test compare_bench::compare_bench ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 2.74s
+

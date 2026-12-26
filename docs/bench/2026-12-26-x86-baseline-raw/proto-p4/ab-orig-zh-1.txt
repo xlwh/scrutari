@@ -1,0 +1,2 @@
+[q] zh or2(wand=off)             p50=   3324.0µs  p99=   5283.3µs  min=   3277.8µs  mean=   3367.7µs  iters=100
+[q] zh or2(wand=on)              p50=   2965.0µs  p99=   3002.6µs  min=   2951.7µs  mean=   2967.2µs  iters=100

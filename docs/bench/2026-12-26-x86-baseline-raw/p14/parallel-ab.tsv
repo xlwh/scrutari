@@ -1,0 +1,16 @@
+-- p13 fs
+test system_bench::bench_system_parallel_read ... SYS_PARALLEL	kind=fs	threads=1	queries=120	secs=0.041	qps=2919	us_per_q=342.5	checksum=ok
+SYS_PARALLEL	kind=fs	threads=8	queries=960	secs=0.070	qps=13786	us_per_q=72.5	checksum=ok
+SYS_PARALLEL	kind=fs	threads=16	queries=1920	secs=0.110	qps=17457	us_per_q=57.3	checksum=ok
+-- p13 mmap
+test system_bench::bench_system_parallel_read ... SYS_PARALLEL	kind=mmap	threads=1	queries=120	secs=0.038	qps=3143	us_per_q=318.1	checksum=ok
+SYS_PARALLEL	kind=mmap	threads=8	queries=960	secs=0.067	qps=14253	us_per_q=70.2	checksum=ok
+SYS_PARALLEL	kind=mmap	threads=16	queries=1920	secs=0.108	qps=17716	us_per_q=56.4	checksum=ok
+-- p14 fs
+test system_bench::bench_system_parallel_read ... SYS_PARALLEL	kind=fs	threads=1	queries=120	secs=0.041	qps=2955	us_per_q=338.4	checksum=ok
+SYS_PARALLEL	kind=fs	threads=8	queries=960	secs=0.072	qps=13358	us_per_q=74.9	checksum=ok
+SYS_PARALLEL	kind=fs	threads=16	queries=1920	secs=0.113	qps=17051	us_per_q=58.6	checksum=ok
+-- p14 mmap
+test system_bench::bench_system_parallel_read ... SYS_PARALLEL	kind=mmap	threads=1	queries=120	secs=0.042	qps=2825	us_per_q=354.0	checksum=ok
+SYS_PARALLEL	kind=mmap	threads=8	queries=960	secs=0.069	qps=13999	us_per_q=71.4	checksum=ok
+SYS_PARALLEL	kind=mmap	threads=16	queries=1920	secs=0.108	qps=17792	us_per_q=56.2	checksum=ok

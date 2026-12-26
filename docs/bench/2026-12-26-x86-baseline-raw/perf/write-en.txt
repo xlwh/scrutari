@@ -1,0 +1,22 @@
+
+running 1 test
+test e2e_bench::bench_en_100k ... [en-100k] write: 100000 docs in 2.432s → 41116 docs/s (20000-doc commits)
+[en-100k] storage: 35 MB (371 bytes/doc)
+[en-100k] peak alloc (write phase): 115.1 MB
+[q] term_common(body:the)        p50=    910.3µs  p99=    918.4µs  min=    901.6µs  mean=    910.0µs  iters=100
+[q] term_medium(body:people)     p50=    196.1µs  p99=    225.4µs  min=    193.8µs  mean=    197.1µs  iters=100
+[q] term_rare(body:tundra)       p50=    127.9µs  p99=    132.3µs  min=    126.7µs  mean=    128.4µs  iters=100
+[q] and(people,world)            p50=    396.9µs  p99=    418.1µs  min=    392.6µs  mean=    398.5µs  iters=100
+[q] or4(wand=off)                p50=   1148.4µs  p99=   1662.0µs  min=   1136.6µs  mean=   1167.4µs  iters=100
+[q] or4(wand=on)                 p50=   1334.0µs  p99=   1417.5µs  min=   1316.6µs  mean=   1338.9µs  iters=100
+[q] phrase(quick brown)          p50=    372.4µs  p99=    393.7µs  min=    368.6µs  mean=    374.0µs  iters=100
+[q] prefix(go*)                  p50=    964.9µs  p99=    973.8µs  min=    960.2µs  mean=    965.2µs  iters=100
+[q] range(num 10k..20k)          p50=   2583.0µs  p99=   2613.4µs  min=   2549.2µs  mean=   2574.9µs  iters=100
+[q] field_exists(num)            p50=    731.6µs  p99=    735.6µs  min=    728.2µs  mean=    731.8µs  iters=100
+[q] term(cat:news)               p50=      6.5µs  p99=      6.9µs  min=      6.4µs  mean=      6.5µs  iters=100
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 3.56s
+
+[ perf record: Woken up 40 times to write data ]
+[ perf record: Captured and wrote 10.059 MB /root/work/scrutari-perf-results/perf/write-en.data (1076 samples) ]

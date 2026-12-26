@@ -1,0 +1,11 @@
+Q	en	term_common(body:the)	1056.0	1123.3	1037.8	1058.9	300
+Q	en	term_medium(body:people)	146.7	151.8	145.1	147.0	300
+Q	en	term_rare(body:tundra)	81.1	83.7	80.3	81.3	300
+Q	en	and(people,world)	269.3	286.4	266.8	270.1	300
+Q	en	or4(fox,dog,river,night)	830.7	841.9	825.4	831.1	300
+Q	en	phrase(quick brown)	200.7	203.9	198.6	200.9	300
+Q	en	prefix(go*)	753.4	763.0	749.4	754.2	300
+Q	en	wildcard(qu_ck)	148.7	152.4	148.2	149.1	300
+Q	en	range(num 10k..20k)	1775.2	1832.0	1767.9	1778.0	300
+Q	en	field_exists(num)	654.7	666.5	639.8	654.3	300
+Q	en	term(cat:news)	4.8	5.0	4.6	4.8	300

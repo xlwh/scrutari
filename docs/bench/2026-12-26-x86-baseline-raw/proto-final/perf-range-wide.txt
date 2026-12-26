@@ -1,0 +1,35 @@
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 723  of event 'cpu/cycles/P'
+# Event count (approx.): 3439356072
+#
+# Overhead  Command          Shared Object                    Symbol                                                                                                                                             
+# ........  ...............  ...............................  ...................................................................................................................................................
+#
+    15.63%  compare_bench::  scrutari_bench-01e92a80e0f76129  [.] <fst::inner_map::Stream as fst::stream::Streamer>::next
+    13.98%  compare_bench::  scrutari_bench-01e92a80e0f76129  [.] <scrutari::search::multi::FfRangeIterator as scrutari::search::iterator::DocIterator>::advance
+    10.22%  compare_bench::  scrutari_bench-01e92a80e0f76129  [.] <scrutari::formats::terms::TermsReader>::block
+     9.81%  compare_bench::  libc.so.6                        [.] _int_malloc
+     7.22%  compare_bench::  scrutari_bench-01e92a80e0f76129  [.] <scrutari::index::segment_reader::TermsBlockCache>::find_meta
+     6.90%  compare_bench::  scrutari_bench-01e92a80e0f76129  [.] <hashbrown::raw::RawTable<(u64, u32)>>::reserve_rehash::<hashbrown::map::make_hasher<u64, u32, scrutari::search::multi::U64Build>::{closure#0}>
+     5.17%  compare_bench::  libc.so.6                        [.] _int_free_merge_chunk
+     4.49%  compare_bench::  scrutari_bench-01e92a80e0f76129  [.] <fst::raw::node::Node>::new
+     3.99%  compare_bench::  libc.so.6                        [.] _int_free_chunk
+     3.31%  compare_bench::  libc.so.6                        [.] cfree@GLIBC_2.2.5
+     3.13%  compare_bench::  scrutari_bench-01e92a80e0f76129  [.] scrutari::search::search
+     3.02%  compare_bench::  scrutari_bench-01e92a80e0f76129  [.] scrutari::search::multi::ff_range_fastpath
+     2.72%  compare_bench::  scrutari_bench-01e92a80e0f76129  [.] __rustc::__rust_alloc
+     1.66%  compare_bench::  libc.so.6                        [.] __libc_malloc2
+     1.29%  compare_bench::  libm.so.6                        [.] __logf_fma
+     1.29%  compare_bench::  libc.so.6                        [.] __memcmp_evex_movbe
+     1.27%  compare_bench::  libc.so.6                        [.] unlink_chunk.isra.0
+     1.16%  compare_bench::  scrutari_bench-01e92a80e0f76129  [.] <scrutari::directory::FileSlice>::read_at
+     1.14%  compare_bench::  scrutari_bench-01e92a80e0f76129  [.] <scrutari::formats::fastfield::FastFieldReader>::block_values
+
+
+#
+# (Cannot load tips.txt file, please install perf!)
+#

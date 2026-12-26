@@ -1,0 +1,40 @@
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+     Running unittests src/lib.rs (target/release/build/scrutari-bench/01e92a80e0f76129/out/scrutari_bench-01e92a80e0f76129)
+
+running 1 test
+test codec_bench::codec_microbench ... @bench start
+=== M2 codec microbench (128-doc blocks, doc deltas) ===
+
+-- dense (gap~1-3) --
+@gen dense (gap~1-3)
+@varint dense (gap~1-3)
+  varint(delta)              encode    0.68 ns/val    8.00 bits/val
+  varint(delta)              decode    0.65 ns/val (sink=98656)
+@sv dense (gap~1-3)
+  stream-vbyte(delta)        encode    1.05 ns/val   10.10 bits/val
+  stream-vbyte(delta)        decode    4.04 ns/val (sink=12780633)
+@bp dense (gap~1-3)
+  bitpacking(delta)          encode    0.13 ns/val    3.06 bits/val
+  bitpacking(delta)          decode    0.22 ns/val (sink=98656)
+
+  summary dense (gap~1-3): enc varint=0.68 sv=1.05 bp=0.13 | dec varint=0.65 sv=4.04 bp=0.22 ns/val
+@done dense (gap~1-3)
+
+-- sparse (gap~50) --
+@gen sparse (gap~50)
+@varint sparse (gap~50)
+  varint(delta)              encode    0.59 ns/val    8.00 bits/val
+  varint(delta)              decode    0.60 ns/val (sink=1638233)
+@sv sparse (gap~50)
+  stream-vbyte(delta)        encode    1.05 ns/val   10.12 bits/val
+  stream-vbyte(delta)        decode    4.03 ns/val (sink=212159563)
+@bp sparse (gap~50)
+  bitpacking(delta)          encode    0.17 ns/val    6.06 bits/val
+  bitpacking(delta)          decode    0.22 ns/val (sink=1638233)
+
+  summary sparse (gap~50): enc varint=0.59 sv=1.05 bp=0.17 | dec varint=0.60 sv=4.03 bp=0.22 ns/val
+@done sparse (gap~50)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 0.18s
+

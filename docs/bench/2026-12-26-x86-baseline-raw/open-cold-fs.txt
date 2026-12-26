@@ -1,0 +1,13 @@
+
+running 1 test
+test system_bench::bench_system_open_cold ... SYS_OPEN	kind=fs	n=100000	index_open_ms=2.86	searcher_open_ms_med=0.36	searcher_open_ms_min=0.28
+SYS_COLD	kind=fs	term(people)              	first_us=   5909.5	warm_p50_us=    288.3
+SYS_COLD	kind=fs	or4(fox,dog,river,night)  	first_us=   9033.9	warm_p50_us=   2131.9
+SYS_COLD	kind=fs	phrase(quick brown)       	first_us=   2831.0	warm_p50_us=    841.2
+SYS_COLD	kind=fs	prefix(go*)               	first_us=   1998.0	warm_p50_us=   1693.4
+SYS_COLD	kind=fs	range(num 10k..20k)       	first_us=   3763.8	warm_p50_us=   2615.7
+SYS_COLD	kind=fs	field_exists(num)         	first_us=    737.6	warm_p50_us=    728.8
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 13 filtered out; finished in 0.33s
+

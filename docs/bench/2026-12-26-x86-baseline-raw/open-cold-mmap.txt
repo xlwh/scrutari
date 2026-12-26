@@ -1,0 +1,13 @@
+
+running 1 test
+test system_bench::bench_system_open_cold ... SYS_OPEN	kind=mmap	n=100000	index_open_ms=3.87	searcher_open_ms_med=0.72	searcher_open_ms_min=0.54
+SYS_COLD	kind=mmap	term(people)              	first_us=   3858.4	warm_p50_us=    217.5
+SYS_COLD	kind=mmap	or4(fox,dog,river,night)  	first_us=   5948.3	warm_p50_us=    779.4
+SYS_COLD	kind=mmap	phrase(quick brown)       	first_us=   2689.9	warm_p50_us=    193.6
+SYS_COLD	kind=mmap	prefix(go*)               	first_us=    984.0	warm_p50_us=    726.3
+SYS_COLD	kind=mmap	range(num 10k..20k)       	first_us=   2075.5	warm_p50_us=   1785.1
+SYS_COLD	kind=mmap	field_exists(num)         	first_us=    729.5	warm_p50_us=    727.7
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 13 filtered out; finished in 0.19s
+

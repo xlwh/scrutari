@@ -1,0 +1,22 @@
+
+running 1 test
+test e2e_bench::bench_en_100k ... [en-100000] write: 100000 docs in 1.879s → 53206 docs/s (20000-doc commits)
+[en-100000] storage: 35 MB (371 bytes/doc)
+[en-100000] peak alloc (write phase): 115.1 MB
+[q] term_common(body:the)        p50=    916.3µs  p99=    935.5µs  min=    904.2µs  mean=    917.5µs  iters=100
+[q] term_medium(body:people)     p50=    194.5µs  p99=    198.4µs  min=    193.3µs  mean=    195.0µs  iters=100
+[q] term_rare(body:tundra)       p50=    125.1µs  p99=    128.0µs  min=    124.1µs  mean=    125.5µs  iters=100
+[q] and(people,world)            p50=    395.6µs  p99=    411.0µs  min=    391.9µs  mean=    397.8µs  iters=100
+[q] or4(wand=off)                p50=   1169.7µs  p99=   1199.6µs  min=   1157.5µs  mean=   1173.5µs  iters=100
+[q] or4(wand=on)                 p50=   1099.8µs  p99=   1201.6µs  min=   1087.5µs  mean=   1103.5µs  iters=100
+[q] phrase(quick brown)          p50=    376.1µs  p99=    390.9µs  min=    372.5µs  mean=    377.2µs  iters=100
+[q] prefix(go*)                  p50=    941.2µs  p99=    950.7µs  min=    935.1µs  mean=    941.2µs  iters=100
+[q] range(num 10k..20k)          p50=   1931.0µs  p99=   3063.6µs  min=   1925.6µs  mean=   1966.1µs  iters=100
+[q] field_exists(num)            p50=      0.3µs  p99=      0.3µs  min=      0.3µs  mean=      0.3µs  iters=100
+[q] term(cat:news)               p50=     10.1µs  p99=     10.7µs  min=     10.0µs  mean=     10.1µs  iters=100
+[q] regex(qu.*ck)                p50=    648.6µs  p99=   1202.9µs  min=    640.5µs  mean=    774.0µs  iters=100
+[q] regex(th.*)                  p50=  11568.7µs  p99=  11739.7µs  min=  11278.5µs  mean=  11518.3µs  iters=100
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 14 filtered out; finished in 4.18s
+

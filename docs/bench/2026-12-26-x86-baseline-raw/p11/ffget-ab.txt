@@ -1,0 +1,8 @@
+# P11 FastFieldReader::get 块缓存 A/B（同会话，idx-en-100k，n=100000，EasyReader::value 循环）
+# old = P10 实现（每次 get 分配 3 Vec + 整块解 1024 值 + block_head read_at）
+# new = P11 实现（2 槽原始块缓存 + 只解目标 128 值 chunk + 尾块解析值缓存）
+# 单位 ns/op（含 EasyReader::value 开销：snapshot + field 查找）
+old fs   seq=371.6 rnd=391.6
+new fs   seq=53.0  rnd=189.6
+old mmap seq=259.7 rnd=261.8
+new mmap seq=52.6  rnd=75.3
