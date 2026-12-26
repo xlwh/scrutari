@@ -151,6 +151,25 @@ fn test_prefix_wildcard_fuzzy() {
         "prefix fox"
     );
 
+    // 无匹配前缀/通配符必须为空（回归：FieldPrefixedAutomaton 经 fst::search
+    // 时依赖 is_match，PrefixAutomaton 死态 u16::MAX 曾被误判为匹配 → 返回全量）
+    let got = run(
+        &r,
+        &Query::Prefix {
+            field: "body".into(),
+            prefix: b"zzzz".to_vec(),
+        },
+    );
+    assert!(got.is_empty(), "prefix zzzz");
+    let got = run(
+        &r,
+        &Query::Wildcard {
+            field: "body".into(),
+            pattern: b"zzzz*".to_vec(),
+        },
+    );
+    assert!(got.is_empty(), "wildcard zzzz*");
+
     // wildcard "f*x"：模式须匹配整个 term → 以 x 结尾的 fox（d1/d3/d6）；foxy 不匹配
     let got = run(
         &r,

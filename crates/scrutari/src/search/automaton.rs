@@ -105,7 +105,9 @@ impl fst::Automaton for PrefixAutomaton {
     }
 
     fn is_match(&self, state: &Self::State) -> bool {
-        (*state as usize) >= self.prefix.len()
+        let s = *state as usize;
+        // 死态 u16::MAX 不得视为匹配（fst::Streamer 在键尾只看 is_match）。
+        s != u16::MAX as usize && s >= self.prefix.len()
     }
 
     fn can_match(&self, state: &Self::State) -> bool {
