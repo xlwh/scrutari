@@ -105,9 +105,23 @@ pub fn encode_var_u32_slice(vals: &[u32], out: &mut Vec<u8>) {
 }
 
 /// 解码 `count` 个 varint `u32`；返回消耗字节数（非法输入返回 usize::MAX）。
+///
+/// P12：单字节 varint 快路径（位置 delta 绝大多数 < 128），跳过函数调用与
+/// 逐字节 shift 循环。
+#[inline(always)]
 pub fn decode_var_u32_slice(input: &[u8], count: usize, out: &mut [u32]) -> usize {
     let mut off = 0usize;
+    let len = input.len();
     for slot in out.iter_mut().take(count) {
+        if off >= len {
+            return usize::MAX;
+        }
+        let b0 = input[off];
+        if b0 < 0x80 {
+            *slot = b0 as u32;
+            off += 1;
+            continue;
+        }
         let (v, used) = decode_var_u32(input, off);
         if used == 0 {
             return usize::MAX;
@@ -116,6 +130,39 @@ pub fn decode_var_u32_slice(input: &[u8], count: usize, out: &mut [u32]) -> usiz
         off += used;
     }
     off
+}
+
+/// 跳过 `count` 个 varint `u32`（不写出解码值）；返回消耗字节数（非法输入返回 usize::MAX）。
+///
+/// P5：惰性 pos/pay 解码用——为下一块定位只需块长度，无需解码数值。
+/// P12：单字节快路径（且强制内联——体积增大后 LLVM 不再内联到
+/// decode_next_block，perf 实证 or2 出现 skip_var 独立帧 +1.2%）。
+#[inline(always)]
+pub fn skip_var_u32_slice(input: &[u8], count: usize) -> usize {
+    let mut i = 0usize;
+    let len = input.len();
+    for _ in 0..count {
+        if i >= len {
+            return usize::MAX;
+        }
+        if input[i] < 0x80 {
+            i += 1;
+            continue;
+        }
+        let mut n = 0u8;
+        loop {
+            if i >= len || n >= 5 {
+                return usize::MAX;
+            }
+            let b = input[i];
+            i += 1;
+            n += 1;
+            if b & 0x80 == 0 {
+                break;
+            }
+        }
+    }
+    i
 }
 
 /// zigzag 逆变换。

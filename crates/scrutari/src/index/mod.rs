@@ -12,6 +12,81 @@ pub use index_writer::{IndexOptions, IndexWriter, WriterBatch};
 
 use std::collections::HashMap;
 
+/// P7：写路径字节 hasher（FxHash 变体，不用 SipHash）。
+///
+/// perf：`FieldBuf::terms` 的 SipHash(Vec<u8>) 占 EN 写路径 ~7%；
+/// 词表键均为内部短字节串，无需抗碰撞密码学强度。
+#[derive(Default, Clone, Copy)]
+pub struct FxHashBuild;
+
+/// FxHash 状态（8B 分块乘加）。
+#[derive(Default)]
+pub struct FxHasher {
+    hash: u64,
+}
+
+const FX_K: u64 = 0x517cc1b727220a95;
+
+impl FxHasher {
+    #[inline]
+    fn add(&mut self, v: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ v).wrapping_mul(FX_K);
+    }
+}
+
+impl std::hash::Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            let v = u64::from_le_bytes(bytes[..8].try_into().expect("8 bytes"));
+            self.add(v);
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let v = u32::from_le_bytes(bytes[..4].try_into().expect("4 bytes")) as u64;
+            self.add(v);
+            bytes = &bytes[4..];
+        }
+        for &b in bytes {
+            self.add(b as u64);
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.add(i as u64);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add(i as u64);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add(i as u64);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+}
+
+impl std::hash::BuildHasher for FxHashBuild {
+    type Hasher = FxHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> FxHasher {
+        FxHasher::default()
+    }
+}
+
 /// 单字段索引特征（对齐 iresearch IndexFeatures）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FieldFeatures {
@@ -90,6 +165,37 @@ impl PostingBuf {
         Self::default()
     }
 
+    /// P10：按预估规模预分配（合并路径由各源 term 的 docs_count/freq_sum
+    /// 求和得到；避免大 term（body "the": 1M docs × 位置/偏移）反复倍增拷贝，
+    /// 同时无 pos/offsets 特征的字段不为空 Vec 分配）。
+    pub fn with_capacity(docs: usize, freq_sum: usize, has_pos: bool, has_off: bool) -> Self {
+        PostingBuf {
+            docs: Vec::with_capacity(docs),
+            freqs: Vec::with_capacity(docs),
+            pos_flat: if has_pos {
+                Vec::with_capacity(freq_sum)
+            } else {
+                Vec::new()
+            },
+            pos_bounds: if has_pos {
+                Vec::with_capacity(docs)
+            } else {
+                Vec::new()
+            },
+            off_flat: if has_off {
+                Vec::with_capacity(freq_sum)
+            } else {
+                Vec::new()
+            },
+            off_bounds: if has_off {
+                Vec::with_capacity(docs)
+            } else {
+                Vec::new()
+            },
+            last_doc: u32::MAX,
+        }
+    }
+
     /// 为当前 doc 追加一次出现。
     ///
     /// `position`/`offsets` 按字段特征裁剪存储（None = 不记录）。
@@ -97,8 +203,13 @@ impl PostingBuf {
         if self.last_doc != doc {
             self.docs.push(doc);
             self.freqs.push(0);
-            self.pos_bounds.push(self.pos_flat.len() as u32);
-            self.off_bounds.push(self.off_flat.len() as u32);
+            // P7：按特征惰性分配 bounds（无 pos/offsets 字段不再每 term 分配空 Vec）
+            if position.is_some() {
+                self.pos_bounds.push(self.pos_flat.len() as u32);
+            }
+            if offsets.is_some() {
+                self.off_bounds.push(self.off_flat.len() as u32);
+            }
             self.last_doc = doc;
         }
         *self.freqs.last_mut().expect("doc just pushed") += 1;
@@ -127,8 +238,12 @@ impl PostingBuf {
         if self.last_doc != doc {
             self.docs.push(doc);
             self.freqs.push(freq);
-            self.pos_bounds.push(self.pos_flat.len() as u32);
-            self.off_bounds.push(self.off_flat.len() as u32);
+            if !positions.is_empty() {
+                self.pos_bounds.push(self.pos_flat.len() as u32);
+            }
+            if !offsets.is_empty() {
+                self.off_bounds.push(self.off_flat.len() as u32);
+            }
             self.last_doc = doc;
         }
         self.pos_flat.extend_from_slice(positions);
@@ -137,10 +252,11 @@ impl PostingBuf {
 }
 
 /// 单字段内存 invert 缓冲。
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct FieldBuf {
     /// term → postings。flush 时排序。
-    pub terms: HashMap<Vec<u8>, PostingBuf>,
+    /// P7：FxHash（替代 SipHash）+ 命中路径零分配（见 [`FieldBuf::add_token`]）。
+    pub terms: HashMap<Vec<u8>, PostingBuf, FxHashBuild>,
     /// norms（每 doc 1 字节）。
     pub norms: Vec<u8>,
     /// 特征。
@@ -157,11 +273,26 @@ pub struct FieldBuf {
     last_counted_doc: u32,
 }
 
+impl Default for FieldBuf {
+    fn default() -> Self {
+        FieldBuf {
+            terms: HashMap::with_hasher(FxHashBuild),
+            norms: Vec::new(),
+            features: FieldFeatures::default(),
+            values: Vec::new(),
+            ff_exists: roaring::RoaringBitmap::new(),
+            docs_with_field: 0,
+            total_term_freq: 0,
+            last_counted_doc: u32::MAX,
+        }
+    }
+}
+
 impl FieldBuf {
     /// 新建带特征的字段缓冲。
     pub fn new(features: FieldFeatures) -> Self {
         FieldBuf {
-            terms: HashMap::new(),
+            terms: HashMap::with_hasher(FxHashBuild),
             norms: Vec::new(),
             features,
             values: Vec::new(),
@@ -181,7 +312,12 @@ impl FieldBuf {
             self.last_counted_doc = doc;
         }
         self.total_term_freq += 1;
-        let buf = self.terms.entry(term.to_vec()).or_default();
+        // P7：先按 &[u8] 查（Borrow<[u8]>），命中零分配；仅新 term 才 to_vec。
+        // 原实现 entry(term.to_vec()) 每 token 一次堆分配（perf：malloc ~22%）。
+        let buf = match self.terms.get_mut(term) {
+            Some(b) => b,
+            None => self.terms.entry(term.to_vec()).or_default(),
+        };
         let position = if with_pos { Some(token.position) } else { None };
         let offsets = if need_off {
             Some((token.start, token.end))

@@ -189,14 +189,23 @@ impl StoredFieldsReader {
         if blk >= self.block_offsets.len() {
             return Ok(None);
         }
-        let docs = self.load_block(blk)?;
-        Ok(docs.into_iter().find(|d| d.doc == doc))
+        self.load_block(blk)?;
+        // 只克隆命中的 doc（原实现每次 get 都深拷贝整块 32 个 StoredDoc，
+        // 合并/取 stored 场景放大为 32x 分配）
+        Ok(self
+            .cached_block
+            .as_ref()
+            .expect("block loaded")
+            .1
+            .iter()
+            .find(|d| d.doc == doc)
+            .cloned())
     }
 
-    fn load_block(&mut self, blk: usize) -> Result<Vec<StoredDoc>> {
-        if let Some((b, docs)) = &self.cached_block {
+    fn load_block(&mut self, blk: usize) -> Result<()> {
+        if let Some((b, _)) = &self.cached_block {
             if *b == blk {
-                return Ok(docs.clone());
+                return Ok(());
             }
         }
         let off = self.block_offsets[blk];
@@ -216,8 +225,8 @@ impl StoredFieldsReader {
             .into_iter()
             .map(|(doc, fields)| StoredDoc { doc, fields })
             .collect();
-        self.cached_block = Some((blk, docs.clone()));
-        Ok(docs)
+        self.cached_block = Some((blk, docs));
+        Ok(())
     }
 
     fn decode_frames(raw: &[u8]) -> Result<Vec<(u32, StoredFieldValues)>> {

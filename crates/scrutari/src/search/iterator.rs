@@ -262,6 +262,10 @@ pub struct TermLeaf<'a> {
     scorer: crate::search::scorer::TermScorerCtx<'a>,
     /// 跳过已删除文档。
     live_only: bool,
+    /// P9：block-max 缓存（当前块号 → 块末 doc 与块分数上界；块变化时重算）。
+    blk_id: usize,
+    blk_last: u32,
+    blk_ub: f32,
 }
 
 impl<'a> TermLeaf<'a> {
@@ -328,7 +332,33 @@ impl<'a> TermLeaf<'a> {
             freq: 0,
             scorer,
             live_only,
+            blk_id: usize::MAX,
+            blk_last: u32::MAX,
+            blk_ub: 0.0,
         }
+    }
+
+    /// P9：当前块的 `(块末 doc, 块分数上界)`（仅在 cur 有效时语义明确）。
+    ///
+    /// 块上界取自 skip 元数据 `(max_freq, min_len)`；单块 term 用全局上界且
+    /// 块末视为 `u32::MAX`（剩余 doc 全在该块内）。块号未变时走缓存。
+    pub fn block_bounds(&mut self) -> (u32, f32) {
+        let id = self.it.cur_block_id();
+        if id != self.blk_id {
+            let (last, ub) = match self.it.cur_block_meta() {
+                Some((mf, ml)) => (self.it.cur_block_last(), self.scorer.block_ub(mf, ml)),
+                None => (u32::MAX, self.scorer.upper_bound()),
+            };
+            self.blk_id = id;
+            self.blk_last = last;
+            self.blk_ub = ub;
+        }
+        (self.blk_last, self.blk_ub)
+    }
+
+    /// P9：全局分数上界（BM25: `idf*(k1+1)*boost`）。
+    pub fn upper_bound(&self) -> f32 {
+        self.scorer.upper_bound()
     }
 
     fn next_alive(&mut self) -> Option<(DocId, u32)> {
@@ -499,10 +529,58 @@ impl Ord for HeapNode {
     }
 }
 
+/// 并集引擎最小堆/数组节点（P5：8 字节紧凑槽位，替代 BinaryHeap<HeapNode>——
+/// perf 实证 or4/prefix/zh or2 热路径 BinaryHeap pop/push 占 9–14%）。
+#[derive(Clone, Copy)]
+struct UNode {
+    doc: u32,
+    idx: u32,
+}
+
+/// 并集小 k 阈值：≤ 此值用无序数组线性扫描（k≤8 时 O(k) 常数远小于堆 sift）。
+const SMALL_UNION_K: usize = 8;
+
+/// 最小堆下沉（UNode 按 doc 比较；稳定不影响语义——同 doc 节点全部合并）。
+#[inline]
+fn unode_sift_down(nodes: &mut [UNode], mut i: usize) {
+    let n = nodes.len();
+    let item = nodes[i];
+    loop {
+        let mut c = 2 * i + 1;
+        if c >= n {
+            break;
+        }
+        if c + 1 < n && nodes[c + 1].doc < nodes[c].doc {
+            c += 1;
+        }
+        if nodes[c].doc >= item.doc {
+            break;
+        }
+        nodes[i] = nodes[c];
+        i = c;
+    }
+    nodes[i] = item;
+}
+
+/// 原地建堆（Floyd）。
+fn unode_heapify(nodes: &mut [UNode]) {
+    let n = nodes.len();
+    if n < 2 {
+        return;
+    }
+    for i in (0..n / 2).rev() {
+        unode_sift_down(nodes, i);
+    }
+}
+
 /// disjunction（k 路并集，最小堆驱动；score = Σ 命中子分）。
+///
+/// P5：小 k（≤ [`SMALL_UNION_K`]）无序数组线性合并（无堆操作）；大 k 自研
+/// 紧凑堆 + 原地替换根后 sift_down（每次推进 1 次 sift 而非 pop+push 2 次）。
 pub struct Disjunction<'a> {
     subs: Vec<Box<dyn DocIterator + Send + 'a>>,
-    heap: BinaryHeap<HeapNode>,
+    nodes: Vec<UNode>,
+    heap_mode: bool,
     cur: Option<DocId>,
     /// advance 时捕获的合成分数（命中子迭代器推进走之后仍可读）。
     last_score: f32,
@@ -511,15 +589,23 @@ pub struct Disjunction<'a> {
 impl<'a> Disjunction<'a> {
     /// 创建并集迭代器（按 cost 升序排列子迭代器可提升剪枝效率）。
     pub fn new(mut subs: Vec<Box<dyn DocIterator + Send + 'a>>) -> Self {
-        let mut heap = BinaryHeap::with_capacity(subs.len());
+        let mut nodes = Vec::with_capacity(subs.len());
         for (idx, it) in subs.iter_mut().enumerate() {
             if let Some(doc) = it.advance() {
-                heap.push(HeapNode { doc, idx });
+                nodes.push(UNode {
+                    doc,
+                    idx: idx as u32,
+                });
             }
+        }
+        let heap_mode = nodes.len() > SMALL_UNION_K;
+        if heap_mode {
+            unode_heapify(&mut nodes);
         }
         Disjunction {
             subs,
-            heap,
+            nodes,
+            heap_mode,
             cur: None,
             last_score: 0.0,
         }
@@ -528,31 +614,62 @@ impl<'a> Disjunction<'a> {
 
 impl<'a> DocIterator for Disjunction<'a> {
     fn advance(&mut self) -> Option<DocId> {
-        // 取堆顶（最小 doc），合并所有同 doc 的子迭代器；耗尽契约 doc()=u32::MAX。
-        // 关键：先捕获各命中子分数再推进（推进后 doc() 已越过 cur，无法回读）。
-        let Some(top) = self.heap.pop() else {
+        if self.nodes.is_empty() {
             self.cur = None;
             self.last_score = 0.0;
             return None;
-        };
-        let doc = top.doc;
-        let mut score = self.subs[top.idx].score();
-        // top 只推进一次（经典 disjunction 结构；循环体内不得重复推进 top）
-        if let Some(next) = self.subs[top.idx].advance() {
-            self.heap.push(HeapNode {
-                doc: next,
-                idx: top.idx,
-            });
         }
-        // 合并其余同 doc 节点：先捕分再推进
-        while self.heap.peek().is_some_and(|n| n.doc == doc) {
-            let node = self.heap.pop().unwrap();
-            score += self.subs[node.idx].score();
-            if let Some(next) = self.subs[node.idx].advance() {
-                self.heap.push(HeapNode {
-                    doc: next,
-                    idx: node.idx,
-                });
+        if !self.heap_mode {
+            // 小 k：线性扫最小 doc，再合并所有同 doc 子迭代器（先捕分再推进）
+            let mut min_doc = u32::MAX;
+            for n in &self.nodes {
+                if n.doc < min_doc {
+                    min_doc = n.doc;
+                }
+            }
+            if min_doc == u32::MAX {
+                self.nodes.clear();
+                self.cur = None;
+                self.last_score = 0.0;
+                return None;
+            }
+            let mut score = 0.0f32;
+            for n in self.nodes.iter_mut() {
+                if n.doc == min_doc {
+                    let idx = n.idx as usize;
+                    score += self.subs[idx].score();
+                    n.doc = match self.subs[idx].advance() {
+                        Some(d) => d,
+                        None => u32::MAX,
+                    };
+                }
+            }
+            self.cur = Some(min_doc);
+            self.last_score = score;
+            return Some(min_doc);
+        }
+        // 大 k：堆顶即最小 doc；同 doc 节点循环合并。
+        let doc = self.nodes[0].doc;
+        let mut score = 0.0f32;
+        loop {
+            let idx = self.nodes[0].idx as usize;
+            score += self.subs[idx].score();
+            match self.subs[idx].advance() {
+                Some(next) => {
+                    self.nodes[0].doc = next;
+                    unode_sift_down(&mut self.nodes, 0);
+                }
+                None => {
+                    let last = self.nodes.pop().expect("non-empty heap");
+                    if self.nodes.is_empty() {
+                        break;
+                    }
+                    self.nodes[0] = last;
+                    unode_sift_down(&mut self.nodes, 0);
+                }
+            }
+            if self.nodes.is_empty() || self.nodes[0].doc != doc {
+                break;
             }
         }
         self.cur = Some(doc);
@@ -561,12 +678,19 @@ impl<'a> DocIterator for Disjunction<'a> {
     }
 
     fn seek(&mut self, target: DocId) -> Option<DocId> {
-        // 对所有子迭代器 seek(target) 后重建堆
-        self.heap.clear();
+        // 对所有子迭代器 seek(target) 后重建堆/数组
+        self.nodes.clear();
         for (idx, it) in self.subs.iter_mut().enumerate() {
             if let Some(doc) = it.seek(target) {
-                self.heap.push(HeapNode { doc, idx });
+                self.nodes.push(UNode {
+                    doc,
+                    idx: idx as u32,
+                });
             }
+        }
+        self.heap_mode = self.nodes.len() > SMALL_UNION_K;
+        if self.heap_mode {
+            unode_heapify(&mut self.nodes);
         }
         self.advance()
     }
@@ -584,6 +708,139 @@ impl<'a> DocIterator for Disjunction<'a> {
         self.subs
             .iter()
             .map(|s| s.size_hint())
+            .sum::<u64>()
+            .min(u64::MAX / 2)
+    }
+}
+
+/// P5：term 并集专用引擎（去虚化：直接持有 `Vec<TermLeaf>`，无 Box<dyn>
+/// 逐子虚调用；合并算法与 [`Disjunction`] 相同：小 k 线性 / 大 k 紧凑堆）。
+pub struct TermUnion<'a> {
+    leaves: Vec<TermLeaf<'a>>,
+    nodes: Vec<UNode>,
+    heap_mode: bool,
+    cur: Option<DocId>,
+    last_score: f32,
+}
+
+impl<'a> TermUnion<'a> {
+    /// 创建（叶子须已按 term 构造，live 过滤在叶内）。
+    pub fn new(mut leaves: Vec<TermLeaf<'a>>) -> Self {
+        let mut nodes = Vec::with_capacity(leaves.len());
+        for (idx, leaf) in leaves.iter_mut().enumerate() {
+            if let Some(doc) = leaf.advance() {
+                nodes.push(UNode {
+                    doc,
+                    idx: idx as u32,
+                });
+            }
+        }
+        let heap_mode = nodes.len() > SMALL_UNION_K;
+        if heap_mode {
+            unode_heapify(&mut nodes);
+        }
+        TermUnion {
+            leaves,
+            nodes,
+            heap_mode,
+            cur: None,
+            last_score: 0.0,
+        }
+    }
+}
+
+impl<'a> DocIterator for TermUnion<'a> {
+    fn advance(&mut self) -> Option<DocId> {
+        if self.nodes.is_empty() {
+            self.cur = None;
+            self.last_score = 0.0;
+            return None;
+        }
+        if !self.heap_mode {
+            let mut min_doc = u32::MAX;
+            for n in &self.nodes {
+                if n.doc < min_doc {
+                    min_doc = n.doc;
+                }
+            }
+            if min_doc == u32::MAX {
+                self.nodes.clear();
+                self.cur = None;
+                self.last_score = 0.0;
+                return None;
+            }
+            let mut score = 0.0f32;
+            for n in self.nodes.iter_mut() {
+                if n.doc == min_doc {
+                    let idx = n.idx as usize;
+                    score += self.leaves[idx].score();
+                    n.doc = match self.leaves[idx].advance() {
+                        Some(d) => d,
+                        None => u32::MAX,
+                    };
+                }
+            }
+            self.cur = Some(min_doc);
+            self.last_score = score;
+            return Some(min_doc);
+        }
+        let doc = self.nodes[0].doc;
+        let mut score = 0.0f32;
+        loop {
+            let idx = self.nodes[0].idx as usize;
+            score += self.leaves[idx].score();
+            match self.leaves[idx].advance() {
+                Some(next) => {
+                    self.nodes[0].doc = next;
+                    unode_sift_down(&mut self.nodes, 0);
+                }
+                None => {
+                    let last = self.nodes.pop().expect("non-empty heap");
+                    if self.nodes.is_empty() {
+                        break;
+                    }
+                    self.nodes[0] = last;
+                    unode_sift_down(&mut self.nodes, 0);
+                }
+            }
+            if self.nodes.is_empty() || self.nodes[0].doc != doc {
+                break;
+            }
+        }
+        self.cur = Some(doc);
+        self.last_score = score;
+        Some(doc)
+    }
+
+    fn seek(&mut self, target: DocId) -> Option<DocId> {
+        self.nodes.clear();
+        for (idx, leaf) in self.leaves.iter_mut().enumerate() {
+            if let Some(doc) = leaf.seek(target) {
+                self.nodes.push(UNode {
+                    doc,
+                    idx: idx as u32,
+                });
+            }
+        }
+        self.heap_mode = self.nodes.len() > SMALL_UNION_K;
+        if self.heap_mode {
+            unode_heapify(&mut self.nodes);
+        }
+        self.advance()
+    }
+
+    fn doc(&self) -> DocId {
+        self.cur.unwrap_or(u32::MAX)
+    }
+
+    fn score(&self) -> f32 {
+        self.last_score
+    }
+
+    fn size_hint(&self) -> u64 {
+        self.leaves
+            .iter()
+            .map(|l| l.size_hint())
             .sum::<u64>()
             .min(u64::MAX / 2)
     }

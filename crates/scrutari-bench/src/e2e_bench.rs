@@ -68,6 +68,27 @@ fn num_schema() -> scrutari_easy::Schema {
         .build()
 }
 
+/// P8：BENCH_AUTO_MERGE=1 启用写侧自动合并（段数上限 / 单批段数 / 单批文档上限
+/// 可由 BENCH_AM_MAX_SEGS、BENCH_AM_MERGE_K、BENCH_AM_MAX_DOCS 覆盖）。
+fn bench_auto_merge() -> Option<scrutari::index::merge::AutoMergePolicy> {
+    if std::env::var("BENCH_AUTO_MERGE").is_err() {
+        return None;
+    }
+    let u = |k: &str, d: usize| -> usize {
+        std::env::var(k)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(d)
+    };
+    Some(scrutari::index::merge::AutoMergePolicy {
+        max_segments: u("BENCH_AM_MAX_SEGS", 12),
+        max_merge_segments: u("BENCH_AM_MERGE_K", 8),
+        max_merge_docs: u("BENCH_AM_MAX_DOCS", 200_000) as u32,
+        // P14：BENCH_AM_BG=1 → commit 后后台线程合并（不阻塞写提交）
+        background: std::env::var("BENCH_AM_BG").is_ok(),
+    })
+}
+
 /// 建索引并返回 (EasyIndex, 写耗时 s, 目录字节, 写阶段 peak 分配字节)。
 fn build_index(
     tmp: &Path,
@@ -76,12 +97,18 @@ fn build_index(
     mk_doc: impl Fn(usize) -> Document,
 ) -> (EasyIndex, f64, u64, i64) {
     let commit_every = bench_commit_every();
+    let auto_merge = bench_auto_merge();
+    let am_bg = auto_merge
+        .as_ref()
+        .map(|p| p.background)
+        .unwrap_or(false);
     let index = EasyIndex::open(
         Box::new(scrutari::directory::FsDirectory::new(tmp.join("idx")).expect("fs dir")),
         schema,
         IndexOptions {
             segment_docs_max: commit_every,
             verify_checksums: false,
+            auto_merge,
         },
     )
     .expect("open");
@@ -99,6 +126,16 @@ fn build_index(
     }
     let secs = t0.elapsed().as_secs_f64();
     let bytes = dir_bytes(&tmp.join("idx"));
+    if am_bg {
+        // P14：写耗时已计（commit 返回即止），后台合并完成后再进入查询阶段
+        index.wait_background_merge();
+    }
+    if std::env::var("BENCH_AUTO_MERGE").is_ok() {
+        eprintln!(
+            "[auto_merge] segments={}",
+            index.index_meta().segments.len()
+        );
+    }
     (index, secs, bytes, ALLOC.peak())
 }
 
@@ -116,6 +153,11 @@ fn report_query(name: &str, s: &scrutari_easy::EasyReader, q: &Query, wand: bool
             return;
         }
     }
+    // BENCH_ITERS 可覆盖单查询迭代数（perf 采样/长跑稳定性分析用）
+    let iters = std::env::var("BENCH_ITERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(iters);
     let st = measure_iters(10, iters, || {
         let hits = s.search(q, &opts(wand)).expect("search");
         std::hint::black_box(hits.len());

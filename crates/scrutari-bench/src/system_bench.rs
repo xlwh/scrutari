@@ -60,6 +60,26 @@ fn mk_doc(d: &EnDoc) -> Document {
         .text("cat", d.cat)
 }
 
+/// P8：SYS_AUTO_MERGE=1 启用自动段合并（参数 env 同 e2e_bench：SYS_AM_*）。
+fn sys_auto_merge() -> Option<scrutari::index::merge::AutoMergePolicy> {
+    if std::env::var("SYS_AUTO_MERGE").is_err() {
+        return None;
+    }
+    let u = |k: &str, d: usize| -> usize {
+        std::env::var(k)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(d)
+    };
+    Some(scrutari::index::merge::AutoMergePolicy {
+        max_segments: u("SYS_AM_MAX_SEGS", 12),
+        max_merge_segments: u("SYS_AM_MERGE_K", 8),
+        max_merge_docs: u("SYS_AM_MAX_DOCS", 200_000) as u32,
+        // P14：SYS_AM_BG=1 → commit 后后台线程合并
+        background: std::env::var("SYS_AM_BG").is_ok(),
+    })
+}
+
 fn open_with_kind(dir: &Path, kind: &str, schema: scrutari_easy::Schema) -> EasyIndex {
     let backend: Box<dyn Directory> = match kind {
         "mmap" => Box::new(MmapDirectory::new(dir).expect("mmap dir")),
@@ -71,6 +91,7 @@ fn open_with_kind(dir: &Path, kind: &str, schema: scrutari_easy::Schema) -> Easy
         IndexOptions {
             segment_docs_max: 20_000,
             verify_checksums: false,
+            auto_merge: None,
         },
     )
     .expect("open")
@@ -159,19 +180,23 @@ fn bench_system_open_cold() {
     let n = env_usize("SYS_N", 100_000);
     if mode == "build" {
         let docs = load_or_gen_en(n, 20261210);
+        let auto_merge = sys_auto_merge();
+        let am_bg = auto_merge.as_ref().map(|p| p.background).unwrap_or(false);
+        let seg_docs = env_usize("SYS_SEG_DOCS", 20_000).max(1);
         let index = EasyIndex::open(
             Box::new(FsDirectory::new(&dir).expect("fs dir")),
             en_schema(),
             IndexOptions {
-                segment_docs_max: 20_000,
+                segment_docs_max: seg_docs,
                 verify_checksums: false,
+                auto_merge,
             },
         )
         .expect("open");
         let t0 = Instant::now();
         let mut i = 0usize;
         while i < n {
-            let end = (i + 20_000).min(n);
+            let end = (i + seg_docs).min(n);
             let mut w = index.writer();
             for d in &docs[i..end] {
                 w.add_document(&mk_doc(d)).expect("add doc");
@@ -180,10 +205,14 @@ fn bench_system_open_cold() {
             i = end;
         }
         let secs = t0.elapsed().as_secs_f64();
+        if am_bg {
+            index.wait_background_merge();
+        }
         println!(
-            "SYS_BUILD\tdir={}\tn={n}\twrite_s={secs:.3}\tdocs_per_s={:.0}",
+            "SYS_BUILD\tdir={}\tn={n}\twrite_s={secs:.3}\tdocs_per_s={:.0}\tsegments={}",
             dir.display(),
-            n as f64 / secs
+            n as f64 / secs,
+            index.index_meta().segments.len()
         );
         return;
     }
@@ -261,6 +290,7 @@ fn bench_system_parallel_read() {
         IndexOptions {
             segment_docs_max: 20_000,
             verify_checksums: false,
+            auto_merge: None,
         },
     )
     .expect("open");
@@ -457,6 +487,59 @@ fn bench_system_consolidate() {
     }
 }
 
+/// P11：fastfield 点查基准（`EasyReader::value`：顺序扫 vs 随机访问）。
+#[test]
+#[ignore]
+fn bench_system_ffget() {
+    let dir = PathBuf::from(env_or("SYS_DIR", "/root/work/bench-data/idx-en-100k"));
+    let kind = env_or("SYS_KIND", "fs");
+    let iters = env_usize("SYS_ITERS", 5);
+    let index = open_with_kind(&dir, &kind, en_schema());
+    let s = index.searcher().expect("searcher");
+    let hits = s
+        .search(
+            &Query::FieldExists {
+                field: "num".into(),
+            },
+            &SearchOptions {
+                top_k: 100_000,
+                scorer: ScorerKind::None,
+                use_wand: false,
+            },
+        )
+        .expect("search");
+    let n = hits.len().max(1);
+    let seq = measure_iters(iters, 1, || {
+        let mut acc = 0u64;
+        for h in &hits {
+            acc ^= s.value(h, "num").unwrap().map(|v| v.as_u64()).unwrap_or(0);
+        }
+        std::hint::black_box(acc);
+    });
+    // 确定性 Fisher-Yates 打乱访问顺序（随机点查）
+    let mut order: Vec<usize> = (0..hits.len()).collect();
+    let mut st = 0x9E37_79B9_7F4A_7C15u64;
+    for i in (1..order.len()).rev() {
+        st = st
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let j = (st >> 33) as usize % (i + 1);
+        order.swap(i, j);
+    }
+    let rnd = measure_iters(iters, 1, || {
+        let mut acc = 0u64;
+        for &i in &order {
+            acc ^= s.value(&hits[i], "num").unwrap().map(|v| v.as_u64()).unwrap_or(0);
+        }
+        std::hint::black_box(acc);
+    });
+    println!(
+        "SEG_FFGET\tkind={kind}\tn={n}\tseq_ns={:.1}\trnd_ns={:.1}",
+        seq.p50_ns as f64 / n as f64,
+        rnd.p50_ns as f64 / n as f64
+    );
+}
+
 /// MVCC 快照语义：旧 reader 在写者提交后仍读旧快照，新 reader 看到新数据。
 #[test]
 fn test_snapshot_isolation_mvcc() {
@@ -468,6 +551,7 @@ fn test_snapshot_isolation_mvcc() {
         IndexOptions {
             segment_docs_max: 20_000,
             verify_checksums: false,
+            auto_merge: None,
         },
     )
     .expect("open");

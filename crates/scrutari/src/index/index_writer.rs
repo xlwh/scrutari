@@ -21,6 +21,7 @@ use crate::error::{Result, ScrutariError};
 use crate::formats::meta::{FieldMeta, SegmentMeta};
 use crate::formats::{write_footer, write_header, FileKind};
 use crate::index::index_meta::{read_index_meta, write_index_meta, IndexMeta, SegmentEntry};
+use crate::index::merge::MergePolicy;
 use crate::index::segment_writer::SegmentWriter;
 use crate::index::FieldFeatures;
 use parking_lot::{Mutex, RwLock};
@@ -36,6 +37,8 @@ pub struct IndexOptions {
     pub segment_docs_max: usize,
     /// 读路径 checksum 校验（writer 内部 reader 默认关闭以提速）。
     pub verify_checksums: bool,
+    /// P8：提交后自动合并策略（None = 关闭，保持原语义）。
+    pub auto_merge: Option<crate::index::merge::AutoMergePolicy>,
 }
 
 impl Default for IndexOptions {
@@ -43,6 +46,7 @@ impl Default for IndexOptions {
         IndexOptions {
             segment_docs_max: 100_000,
             verify_checksums: false,
+            auto_merge: None,
         }
     }
 }
@@ -133,6 +137,18 @@ struct IndexWriterInner {
     seg_counter: AtomicU64,
     /// 提交代。
     generation: AtomicU64,
+    /// P14：后台 auto-merge 线程句柄（最多 1 个在跑）。
+    bg_merge: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl Drop for IndexWriterInner {
+    fn drop(&mut self) {
+        if let Some(h) = self.bg_merge.lock().take() {
+            if h.thread().id() != std::thread::current().id() {
+                let _ = h.join();
+            }
+        }
+    }
 }
 
 /// 索引写入器（单实例）。
@@ -166,6 +182,7 @@ impl IndexWriter {
                 meta_guards: Mutex::new(Vec::new()),
                 seg_counter: AtomicU64::new(seg_counter),
                 generation: AtomicU64::new(generation),
+                bg_merge: Mutex::new(None),
             }),
         };
         Ok(writer)
@@ -317,7 +334,174 @@ impl IndexWriter {
         let cleaner = crate::directory::cleaner::DirectoryCleaner::new(Arc::clone(&inner.refs));
         cleaner.clean(inner.dir.as_ref())?;
 
+        // 8. P8：自动段合并（若配置）：超过段数阈值 → 合并最小批段
+        //    （与手动 consolidate 同一路径；每轮段数至少 -1，循环至阈值内）
+        if let Some(policy) = inner.options.auto_merge.clone() {
+            if policy.background {
+                // P14：后台异步合并（不阻塞 commit 返回；不改变本次 generation）
+                self.spawn_bg_merge(policy);
+            } else {
+                let mut merged_gen = None;
+                while let Some(gen2) = self.consolidate_locked(&policy)? {
+                    merged_gen = Some(gen2);
+                }
+                if let Some(gen2) = merged_gen {
+                    return Ok(gen2);
+                }
+            }
+        }
+
         Ok(generation)
+    }
+
+    /// P14：触发后台合并线程（已有任务未结束则跳过；最多 1 个在跑）。
+    fn spawn_bg_merge(&self, policy: crate::index::merge::AutoMergePolicy) {
+        let mut slot = self.inner.bg_merge.lock();
+        if let Some(h) = slot.as_ref() {
+            if !h.is_finished() {
+                return;
+            }
+        }
+        if let Some(old) = slot.take() {
+            let _ = old.join();
+        }
+        let inner = Arc::clone(&self.inner);
+        *slot = Some(std::thread::spawn(move || {
+            let w = IndexWriter { inner };
+            loop {
+                match w.bg_merge_once(&policy) {
+                    Ok(true) => continue,
+                    Ok(false) => break,
+                    // 后台合并失败不打断写侧（下次 commit 再触发）
+                    Err(_e) => break,
+                }
+            }
+        }));
+    }
+
+    /// P14：等待后台 auto-merge 完成（同步点；无后台任务立即返回）。
+    pub fn wait_background_merge(&self) {
+        loop {
+            let h = self.inner.bg_merge.lock().take();
+            match h {
+                Some(h) => {
+                    let _ = h.join();
+                }
+                None => break,
+            }
+        }
+    }
+
+    /// P14：后台合并一轮。
+    ///
+    /// 合并（源段读取 + merge_segments 写新段）在 commit_lock 之外执行，
+    /// 不阻塞写提交；安装阶段重新加锁并校验选中段 version 未被并发 commit
+    /// 修改，冲突则丢弃新段文件（cleaner 清理），下一轮 commit 再触发。
+    /// 合并期间持源段文件守卫，防止并发 commit 的 cleaner 删除旧版本文件。
+    fn bg_merge_once(&self, policy: &crate::index::merge::AutoMergePolicy) -> Result<bool> {
+        use crate::directory::cleaner::DirectoryCleaner;
+        let inner = &self.inner;
+        // 1) 锁内选段快照 + 建文件守卫
+        let (picked, current, fields, guards) = {
+            let _g = inner.commit_lock.lock();
+            let current = inner.last_meta.read().clone();
+            let picked = policy.pick(&current.segments);
+            if picked.len() < 2 {
+                return Ok(false);
+            }
+            let fields = inner.fields.read().clone();
+            let cleaner = DirectoryCleaner::new(Arc::clone(&inner.refs));
+            let mut guards = Vec::new();
+            for name in &picked {
+                if let Some(entry) = current.segments.iter().find(|s| &s.name == name) {
+                    for f in &entry.files {
+                        guards.push(cleaner.guard(f.clone()));
+                    }
+                    guards.push(cleaner.guard(format!("{}.meta.json", entry.name)));
+                }
+            }
+            (picked, current, fields, guards)
+        };
+        // 2) 无锁合并（源段 reader 打开 + merge_segments 写新段文件）
+        let mut sources = Vec::with_capacity(picked.len());
+        for name in &picked {
+            let entry = current
+                .segments
+                .iter()
+                .find(|s| &s.name == name)
+                .ok_or_else(|| ScrutariError::corrupted_msg("bg merge: picked missing"))?;
+            let smeta = crate::formats::meta::SegmentMeta {
+                name: entry.name.clone(),
+                doc_count: entry.doc_count,
+                live_doc_count: entry.live_doc_count,
+                version: entry.version,
+                files: entry.files.clone(),
+                fields: fields.clone(),
+            };
+            sources.push(crate::index::segment_reader::SegmentReader::open(
+                inner.dir.as_ref(),
+                smeta,
+                inner.options.verify_checksums,
+            )?);
+        }
+        let name = self.next_seg_name();
+        let (mut entry, _doc_ticks) =
+            crate::index::merge::merge_segments(inner.dir.as_ref(), &name, &fields, &sources)?;
+        entry.byte_size = crate::index::merge::segment_byte_size(inner.dir.as_ref(), &name)?;
+        // 源段文件不再读取，释放守卫（安装清理旧段时不再被误保护）
+        drop(guards);
+        // 3) 锁内校验 + 安装
+        let installed = {
+            let _g = inner.commit_lock.lock();
+            let latest = inner.last_meta.read().clone();
+            let unchanged = picked.iter().all(|pn| {
+                let old = current.segments.iter().find(|s| &s.name == pn);
+                let now = latest.segments.iter().find(|s| &s.name == pn);
+                match (old, now) {
+                    (Some(a), Some(b)) => a.version == b.version && a.doc_count == b.doc_count,
+                    _ => false,
+                }
+            });
+            if !unchanged {
+                // 并发变更：丢弃新段（cleaner 清理未引用文件）
+                let cleaner = DirectoryCleaner::new(Arc::clone(&inner.refs));
+                let _ = cleaner.clean(inner.dir.as_ref());
+                false
+            } else {
+                let mut segments: Vec<SegmentEntry> = latest
+                    .segments
+                    .iter()
+                    .filter(|s| !picked.contains(&s.name))
+                    .cloned()
+                    .collect();
+                segments.push(entry);
+                let generation = inner.generation.load(Ordering::Relaxed) + 1;
+                let meta = IndexMeta {
+                    generation,
+                    segment_counter: inner.seg_counter.load(Ordering::Relaxed),
+                    fields: fields.clone(),
+                    segments,
+                };
+                write_index_meta(inner.dir.as_ref(), &meta)?;
+                *inner.last_meta.write() = meta;
+                inner.generation.store(generation, Ordering::Relaxed);
+                {
+                    let mut gs = inner.meta_guards.lock();
+                    gs.clear();
+                    let cleaner = DirectoryCleaner::new(Arc::clone(&inner.refs));
+                    for seg in &inner.last_meta.read().segments {
+                        for f in &seg.files {
+                            gs.push(cleaner.guard(f.clone()));
+                        }
+                        gs.push(cleaner.guard(format!("{}.meta.json", seg.name)));
+                    }
+                }
+                let cleaner = DirectoryCleaner::new(Arc::clone(&inner.refs));
+                cleaner.clean(inner.dir.as_ref())?;
+                true
+            }
+        };
+        Ok(installed)
     }
 
     /// 下一个段名。
@@ -337,8 +521,16 @@ impl IndexWriter {
         &self,
         policy: &dyn crate::index::merge::MergePolicy,
     ) -> Result<Option<u64>> {
+        let _commit = self.inner.commit_lock.lock();
+        self.consolidate_locked(policy)
+    }
+
+    /// 合并段（调用方已持有 commit_lock）。
+    fn consolidate_locked(
+        &self,
+        policy: &dyn crate::index::merge::MergePolicy,
+    ) -> Result<Option<u64>> {
         let inner = &self.inner;
-        let _commit = inner.commit_lock.lock();
         let fields = inner.fields.read().clone();
         let current = inner.last_meta.read().clone();
 

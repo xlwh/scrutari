@@ -56,6 +56,7 @@ impl Builder {
             IndexOptions {
                 segment_docs_max: 5,
                 verify_checksums: false,
+                auto_merge: None,
             },
         )
         .unwrap();
@@ -309,6 +310,7 @@ fn test_io_stability_multi_round() {
         IndexOptions {
             segment_docs_max: 4,
             verify_checksums: false,
+            auto_merge: None,
         },
     )
     .unwrap();
@@ -390,4 +392,84 @@ fn test_io_stability_multi_round() {
             assert!(!live_pks.contains(&format!("r{}_d0", round - 1)));
         }
     }
+}
+
+#[test]
+fn test_auto_merge_policy_on_commit() {
+    use scrutari::directory::FsDirectory;
+    use scrutari::index::merge::AutoMergePolicy;
+    let tmp = tempfile::TempDir::new().unwrap();
+    let w = IndexWriter::open(
+        Box::new(FsDirectory::new(tmp.path()).unwrap()),
+        IndexOptions {
+            segment_docs_max: 2,
+            verify_checksums: false,
+            auto_merge: Some(AutoMergePolicy {
+                max_segments: 3,
+                max_merge_segments: 4,
+                max_merge_docs: 1000,
+                background: false,
+            }),
+        },
+    )
+    .unwrap();
+    w.declare_field("pk", FieldFeatures::text()).unwrap();
+    let mut b = w.get_batch();
+    for i in 0..20u32 {
+        let pk = format!("d{i}");
+        b.start_doc();
+        b.add_tokens("pk", &analyze(&pk)).unwrap();
+        b.end_doc();
+    }
+    w.commit().unwrap();
+    drop(b);
+    let meta = w.index_meta();
+    assert!(
+        meta.segments.len() <= 3,
+        "commit 尾部自动合并后段数应压到阈值内：{}",
+        meta.segments.len()
+    );
+    let r = w.open_reader().unwrap();
+    assert_eq!(r.snapshot().live_doc_count(), 20);
+}
+
+#[test]
+fn test_auto_merge_background_on_commit() {
+    use scrutari::directory::FsDirectory;
+    use scrutari::index::merge::AutoMergePolicy;
+    let tmp = tempfile::TempDir::new().unwrap();
+    let w = IndexWriter::open(
+        Box::new(FsDirectory::new(tmp.path()).unwrap()),
+        IndexOptions {
+            segment_docs_max: 2,
+            verify_checksums: false,
+            auto_merge: Some(AutoMergePolicy {
+                max_segments: 3,
+                max_merge_segments: 4,
+                max_merge_docs: 1000,
+                background: true,
+            }),
+        },
+    )
+    .unwrap();
+    w.declare_field("pk", FieldFeatures::text()).unwrap();
+    let mut b = w.get_batch();
+    for i in 0..20u32 {
+        let pk = format!("d{i}");
+        b.start_doc();
+        b.add_tokens("pk", &analyze(&pk)).unwrap();
+        b.end_doc();
+    }
+    w.commit().unwrap();
+    drop(b);
+    // 后台合并完成（同步点）后段数应压回阈值内，数据不丢
+    w.wait_background_merge();
+    let meta = w.index_meta();
+    assert!(
+        meta.segments.len() <= 3,
+        "后台自动合并后段数应压到阈值内：{}",
+        meta.segments.len()
+    );
+    let r = w.open_reader().unwrap();
+    assert_eq!(r.snapshot().live_doc_count(), 20);
 }

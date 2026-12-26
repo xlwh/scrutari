@@ -11,7 +11,7 @@ use crate::error::{Result, ScrutariError};
 use crate::formats::terms::TermMeta;
 use crate::index::index_reader::IndexState;
 use crate::index::segment_reader::SegmentReader;
-use iterator::{Conjunction, Disjunction, DocId, DocIterator, Exclusion, TermLeaf};
+use iterator::{Conjunction, Disjunction, DocId, DocIterator, Exclusion, TermLeaf, TermUnion};
 pub use scorer::ScorerKind;
 
 /// 单条命中。
@@ -129,13 +129,25 @@ impl Default for SearchOptions {
 /// 查询编译产物：per-segment 可执行的工厂。
 ///
 /// 段无关的部分（Query 树）保留原样；执行时按段绑定统计与迭代器。
-#[derive(Debug, Clone)]
+/// P9：regex 自动机（dense DFA）在 prepare 期编译一次，各段/多次搜索复用。
+#[derive(Clone)]
 pub struct PreparedQuery {
     query: Query,
+    regex: Option<std::sync::Arc<automaton::RegexAutomaton>>,
+}
+
+impl std::fmt::Debug for PreparedQuery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedQuery")
+            .field("query", &self.query)
+            .field("regex_cached", &self.regex.is_some())
+            .finish()
+    }
 }
 
 /// 编译查询。
 pub fn prepare(query: &Query) -> Result<PreparedQuery> {
+    let mut regex = None;
     match query {
         Query::Term { field, term, boost } => {
             if term.is_empty() {
@@ -210,9 +222,10 @@ pub fn prepare(query: &Query) -> Result<PreparedQuery> {
             let pat = std::str::from_utf8(pattern).map_err(|_| {
                 ScrutariError::InvalidArgument("regex pattern must be valid UTF-8".into())
             })?;
-            // fail-fast：编译期拒绝非法/超限模式（执行期各段重复编译仅耗 CPU）
-            crate::search::automaton::RegexAutomaton::new(pat)
+            // fail-fast：编译期拒绝非法/超限模式；编译产物缓存供执行期复用
+            let aut = crate::search::automaton::RegexAutomaton::new(pat)
                 .map_err(ScrutariError::InvalidArgument)?;
+            regex = Some(std::sync::Arc::new(aut));
         }
         Query::Range { field, .. } | Query::GranularRange { field, .. } => {
             if field.is_empty() {
@@ -274,6 +287,7 @@ pub fn prepare(query: &Query) -> Result<PreparedQuery> {
     }
     Ok(PreparedQuery {
         query: query.clone(),
+        regex,
     })
 }
 
@@ -304,6 +318,20 @@ pub fn search(
             return search_term_topk(state, field, term, *boost, opts);
         }
     }
+    // P1 原型：FieldExists 恒 0 分 → 结果 = 按 (seg, doc) 升序的前 k 个存活 doc，
+    // 无需物化全量存在性列/遍历 TopK。
+    if let Query::FieldExists { field } = &prepared.query {
+        return search_field_exists(state, field, opts.top_k);
+    }
+    // P5：并集 top-k 专用路径（Or-of-terms / Terms / Prefix / Wildcard / Fuzzy /
+    // Regex）：具体类型 TermUnion（去 Box<dyn> 逐子虚调用 + 紧凑小 k 线性/大 k 堆）
+    // + 紧致 topk 循环；语义与通用路径逐命中一致（同 per-segment TopK + 全局
+    // (score, seg, doc) tie-break）。
+    if opts.top_k != usize::MAX && opts.top_k > 0 && opts.scorer != ScorerKind::None
+        && union_topk_applicable(&prepared.query)
+    {
+        return search_union_topk(state, &prepared.query, prepared.regex.as_deref(), opts);
+    }
     // M10e：有界 TopK（perf 实证 prefix 26672 Hits 全排序为该 case 第一热点；
     // 通用路径此前收集全部命中再 sort+truncate，O(N log N)）。
     // 与 M7c 单 term 路径同构：per-segment TopK（平局保留 doc 小者）+
@@ -315,7 +343,12 @@ pub fn search(
         // golden 依赖 full 参照 = score 排序序列）
         let mut hits: Vec<Hit> = Vec::new();
         for (seg_idx, seg) in state.segments().iter().enumerate() {
-            let mut it = execute_segment(seg, &prepared.query, opts.scorer)?;
+            let mut it = execute_segment_impl(
+                seg,
+                &prepared.query,
+                opts.scorer,
+                prepared.regex.as_deref(),
+            )?;
             while let Some(_doc) = it.advance() {
                 let score = it.score();
                 hits.push(Hit {
@@ -336,7 +369,12 @@ pub fn search(
     }
     let mut merged: Vec<Hit> = Vec::new();
     for (seg_idx, seg) in state.segments().iter().enumerate() {
-        let mut it = execute_segment(seg, &prepared.query, opts.scorer)?;
+        let mut it = execute_segment_impl(
+            seg,
+            &prepared.query,
+            opts.scorer,
+            prepared.regex.as_deref(),
+        )?;
         let mut topk = wand::TopK::new(opts.top_k);
         while let Some(_doc) = it.advance() {
             let score = it.score();
@@ -359,6 +397,37 @@ pub fn search(
     });
     merged.truncate(opts.top_k);
     Ok(merged)
+}
+
+/// FieldExists 专用路径：分数恒 0，全局 tie-break 为 (segment, doc) 升序；
+/// 有界 top-k 只需前 k 个存活 doc（top_k=MAX 时为全部按序 doc）。
+fn search_field_exists(state: &IndexState, field: &str, top_k: usize) -> Result<Vec<Hit>> {
+    let mut hits: Vec<Hit> = Vec::new();
+    if top_k == 0 {
+        return Ok(hits);
+    }
+    'outer: for (seg_idx, seg) in state.segments().iter().enumerate() {
+        let Some(fid) = seg.meta().field_by_name(field).map(|f| f.id) else {
+            continue;
+        };
+        let Some(ex) = seg.field_exists_docs(fid) else {
+            continue;
+        };
+        for d in ex.iter() {
+            if seg.is_masked(d) {
+                continue;
+            }
+            hits.push(Hit {
+                segment: seg_idx,
+                doc: d,
+                score: 0.0,
+            });
+            if hits.len() >= top_k {
+                break 'outer;
+            }
+        }
+    }
+    Ok(hits)
 }
 
 /// 单 term top-k 专用路径（M7c）：per-segment TopK + skip 块 max_freq θ 剪枝。
@@ -387,39 +456,9 @@ fn search_term_topk(
             opts.scorer,
             boost,
         );
-        let mut leaf = TermLeaf::new(seg, fid, meta, sc, true);
-        let mut local = wand::TopK::new(opts.top_k);
-        // pending：剪枝重定位后待处理的 doc（块首命中不得丢失）
-        let mut pending: Option<u32> = None;
-        loop {
-            let doc = match pending.take() {
-                Some(d) => d,
-                None => match leaf.advance() {
-                    Some(d) => d,
-                    None => break,
-                },
-            };
-            let score = leaf.score();
-            local.push(score, doc);
-            let theta = local.theta();
-            if theta <= 0.0 {
-                continue; // 堆未满
-            }
-            // M10 block-max：skip 条目携带 (max_freq, min_len)，块分数上界
-            // ub = boost·idf·core(max_freq, min_len)——core 对 freq 单调增、
-            // 对 len 单调减 → ub ≥ 块内任何 doc 实际分数。ub ≤ θ 的整块
-            // 不可能进堆（score == θ 的平局 doc 因 doc 升序 tie-break——
-            // 剩余 doc 恒大于已入堆 doc——同样不可能）。可证正确且无需
-            // 任何 x/ceil/floor 数学逆推（原 M7c min_freq_for_theta 弃用）。
-            match leaf.prune_to_min_score(theta)? {
-                crate::formats::postings::SkipPrune::Continue => {}
-                crate::formats::postings::SkipPrune::Repositioned(d, _) => pending = Some(d),
-                crate::formats::postings::SkipPrune::Exhausted => {
-                    break; // 本段剩余全部块 ub ≤ θ
-                }
-            }
-        }
-        for (s, d) in local.into_vec() {
+        let leaf = TermLeaf::new(seg, fid, meta, sc, true);
+        let local = wand::leaf_topk(leaf, opts.top_k)?;
+        for (s, d) in local {
             hits.push(Hit {
                 segment: seg_idx,
                 doc: d,
@@ -438,11 +477,196 @@ fn search_term_topk(
     Ok(hits)
 }
 
+/// P5：并集 top-k 专用路径适用性判定（仅纯并集查询；其余走通用执行器）。
+fn union_topk_applicable(q: &Query) -> bool {
+    match q {
+        Query::Terms { terms, .. } => !terms.is_empty(),
+        Query::Prefix { .. }
+        | Query::Wildcard { .. }
+        | Query::Fuzzy { .. }
+        | Query::Regex { .. } => true,
+        Query::Or(subs) => {
+            !subs.is_empty()
+                && subs
+                    .iter()
+                    .all(|s| matches!(s, Query::Term { .. }))
+        }
+        _ => false,
+    }
+}
+
+/// P9：并集 top-k 专用路径（BM25 走 block-max WAND；其余打分器走具体类型
+/// TermUnion）。
+///
+/// 与通用路径结果完全一致：per-segment TopK（并列保留 doc 小者）+ 全局
+/// (score desc, seg asc, doc asc) 排序截断。
+fn search_union_topk(
+    state: &IndexState,
+    query: &Query,
+    regex_aut: Option<&automaton::RegexAutomaton>,
+    opts: &SearchOptions,
+) -> Result<Vec<Hit>> {
+    let mut hits: Vec<Hit> = Vec::new();
+    // BM25 才有安全的全局/块上界（TfIdf 的 sqrt(tf) 无界 → 走普通并集引擎）
+    let use_bmw = opts.scorer == ScorerKind::Bm25;
+    for (seg_idx, seg) in state.segments().iter().enumerate() {
+        let leaves = build_union_leaves(seg, query, opts.scorer, regex_aut)?;
+        if leaves.is_empty() {
+            continue;
+        }
+        let local: Vec<(f32, u32)> = if leaves.len() == 1 {
+            // 单叶并集：走单 term 的 block-max 整块跳过路径
+            let leaf = leaves.into_iter().next().unwrap();
+            wand::leaf_topk(leaf, opts.top_k)?
+        } else if use_bmw && leaves.len() >= 5 {
+            // P9：多叶（regex/prefix 等）才用 block-max WAND——小 k 同频并集
+            // 剪枝收益低于每步窗口/pivot 维护开销，保留扁平 TermUnion
+            wand::union_wand_topk(leaves, opts.top_k)
+        } else {
+            let mut union = TermUnion::new(leaves);
+            let mut local = wand::TopK::new(opts.top_k);
+            while let Some(doc) = union.advance() {
+                let score = union.score();
+                local.push(score, doc);
+            }
+            local.into_vec()
+        };
+        for (s, d) in local {
+            hits.push(Hit {
+                segment: seg_idx,
+                doc: d,
+                score: s,
+            });
+        }
+    }
+    hits.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.segment.cmp(&b.segment))
+            .then(a.doc.cmp(&b.doc))
+    });
+    hits.truncate(opts.top_k);
+    Ok(hits)
+}
+
+/// P5：按查询形状解析并集叶子（term、自动机匹配 term 集合；缺字段/缺 term 跳过）。
+fn build_union_leaves<'a>(
+    seg: &'a SegmentReader,
+    query: &Query,
+    scorer_kind: ScorerKind,
+    regex_aut: Option<&automaton::RegexAutomaton>,
+) -> Result<Vec<TermLeaf<'a>>> {
+    let mut leaves: Vec<TermLeaf<'a>> = Vec::new();
+    let push_term = |fid: u32, meta: TermMeta, boost: f32, leaves: &mut Vec<TermLeaf<'a>>| {
+        let sc = crate::search::scorer::TermScorerCtx::new(
+            seg,
+            fid,
+            meta.docs_count,
+            scorer_kind,
+            boost,
+        );
+        leaves.push(TermLeaf::new(seg, fid, meta, sc, true));
+    };
+    match query {
+        Query::Terms { field, terms } => {
+            let Some(fid) = seg.meta().field_by_name(field).map(|f| f.id) else {
+                return Ok(leaves);
+            };
+            for t in terms {
+                if let Some(meta) = seg.term_info(fid, t)? {
+                    push_term(fid, meta, 1.0, &mut leaves);
+                }
+            }
+        }
+        Query::Or(subs) => {
+            for s in subs {
+                if let Query::Term { field, term, boost } = s {
+                    let Some(fid) = seg.meta().field_by_name(field).map(|f| f.id) else {
+                        continue;
+                    };
+                    if let Some(meta) = seg.term_info(fid, term)? {
+                        push_term(fid, meta, *boost, &mut leaves);
+                    }
+                }
+            }
+        }
+        Query::Prefix { field, prefix } => {
+            let Some(fid) = seg.meta().field_by_name(field).map(|f| f.id) else {
+                return Ok(leaves);
+            };
+            let aut = automaton::prefix_automaton(prefix);
+            for meta in seg.terms_matching_metas(fid, &aut)? {
+                push_term(fid, meta, 1.0, &mut leaves);
+            }
+        }
+        Query::Wildcard { field, pattern } => {
+            let Some(fid) = seg.meta().field_by_name(field).map(|f| f.id) else {
+                return Ok(leaves);
+            };
+            let Some(aut) = automaton::WildcardAutomaton::new(pattern) else {
+                return Err(ScrutariError::InvalidArgument(
+                    "wildcard pattern > 64 bytes".into(),
+                ));
+            };
+            for meta in seg.terms_matching_metas(fid, &aut)? {
+                push_term(fid, meta, 1.0, &mut leaves);
+            }
+        }
+        Query::Fuzzy {
+            field,
+            term,
+            max_edits,
+        } => {
+            let Some(fid) = seg.meta().field_by_name(field).map(|f| f.id) else {
+                return Ok(leaves);
+            };
+            let term_str = String::from_utf8_lossy(term).into_owned();
+            let aut = automaton::FuzzyAutomaton::new(&term_str, *max_edits);
+            for meta in seg.terms_matching_metas(fid, &aut)? {
+                push_term(fid, meta, 1.0, &mut leaves);
+            }
+        }
+        Query::Regex { field, pattern } => {
+            let Some(fid) = seg.meta().field_by_name(field).map(|f| f.id) else {
+                return Ok(leaves);
+            };
+            let compiled;
+            let aut = match regex_aut {
+                Some(a) => a,
+                None => {
+                    let pat = std::str::from_utf8(pattern).map_err(|_| {
+                        ScrutariError::InvalidArgument("regex pattern must be valid UTF-8".into())
+                    })?;
+                    compiled = automaton::RegexAutomaton::new(pat)
+                        .map_err(ScrutariError::InvalidArgument)?;
+                    &compiled
+                }
+            };
+            for meta in seg.terms_matching_metas(fid, aut)? {
+                push_term(fid, meta, 1.0, &mut leaves);
+            }
+        }
+        _ => {}
+    }
+    Ok(leaves)
+}
+
 /// 在单段上执行查询 → doc 迭代器（含打分）。
 pub fn execute_segment<'a>(
     seg: &'a SegmentReader,
     query: &Query,
     scorer_kind: ScorerKind,
+) -> Result<Box<dyn DocIterator + Send + 'a>> {
+    execute_segment_impl(seg, query, scorer_kind, None)
+}
+
+/// P9：带预编译 regex 自动机的段执行入口（search 路径复用 prepare 缓存）。
+fn execute_segment_impl<'a>(
+    seg: &'a SegmentReader,
+    query: &Query,
+    scorer_kind: ScorerKind,
+    regex_aut: Option<&automaton::RegexAutomaton>,
 ) -> Result<Box<dyn DocIterator + Send + 'a>> {
     match query {
         Query::Term { field, term, boost } => {
@@ -477,25 +701,25 @@ pub fn execute_segment<'a>(
         Query::And(subs) => {
             let mut iters = Vec::with_capacity(subs.len());
             for s in subs {
-                iters.push(execute_segment(seg, s, scorer_kind)?);
+                iters.push(execute_segment_impl(seg, s, scorer_kind, regex_aut)?);
             }
             Ok(Box::new(Conjunction::new(iters)))
         }
         Query::Or(subs) => {
             let mut iters = Vec::with_capacity(subs.len());
             for s in subs {
-                iters.push(execute_segment(seg, s, scorer_kind)?);
+                iters.push(execute_segment_impl(seg, s, scorer_kind, regex_aut)?);
             }
             Ok(Box::new(Disjunction::new(iters)))
         }
         Query::Not { incl, excl } => {
-            let incl_it = execute_segment(seg, incl, scorer_kind)?;
-            let excl_it = execute_segment(seg, excl, scorer_kind)?;
+            let incl_it = execute_segment_impl(seg, incl, scorer_kind, regex_aut)?;
+            let excl_it = execute_segment_impl(seg, excl, scorer_kind, regex_aut)?;
             Ok(Box::new(Exclusion::new(incl_it, excl_it)))
         }
         Query::Boost { inner, boost } => {
             // 提升语义：分数 × boost
-            let inner_it = execute_segment(seg, inner, scorer_kind)?;
+            let inner_it = execute_segment_impl(seg, inner, scorer_kind, regex_aut)?;
             let b = *boost;
             Ok(Box::new(BoostIterator {
                 inner: inner_it,
@@ -514,12 +738,12 @@ pub fn execute_segment<'a>(
                     boost: 1.0,
                 })
                 .collect();
-            execute_segment(seg, &Query::Or(or), scorer_kind)
+            execute_segment_impl(seg, &Query::Or(or), scorer_kind, regex_aut)
         }
         Query::MinMatch { subs, min_match } => {
             let mut iters = Vec::with_capacity(subs.len());
             for s in subs {
-                iters.push(execute_segment(seg, s, scorer_kind)?);
+                iters.push(execute_segment_impl(seg, s, scorer_kind, regex_aut)?);
             }
             Ok(Box::new(iterator::MinMatch::new(iters, *min_match)))
         }
@@ -562,7 +786,12 @@ pub fn execute_segment<'a>(
                     boost: 1.0,
                 })
                 .collect();
-            execute_segment(seg, &Query::MinMatch { subs, min_match }, scorer_kind)
+            execute_segment_impl(
+                seg,
+                &Query::MinMatch { subs, min_match },
+                scorer_kind,
+                regex_aut,
+            )
         }
         Query::ByNestedFilter {
             key_field,
@@ -573,7 +802,7 @@ pub fn execute_segment<'a>(
                 return Ok(Box::new(iterator::EmptyIterator::new()));
             };
             // 1. nested 命中物化（叶子迭代器均为 live-only）
-            let mut nested_it = execute_segment(seg, nested, scorer_kind)?;
+            let mut nested_it = execute_segment_impl(seg, nested, scorer_kind, regex_aut)?;
             let mut nested_docs = std::collections::HashSet::new();
             while let Some(d) = nested_it.advance() {
                 nested_docs.insert(d);
@@ -614,7 +843,7 @@ pub fn execute_segment<'a>(
                 return Ok(Box::new(iterator::EmptyIterator::new()));
             }
             // 4. group 子查询 + 过滤（分数 = group）
-            let group_it = execute_segment(seg, group, scorer_kind)?;
+            let group_it = execute_segment_impl(seg, group, scorer_kind, regex_aut)?;
             Ok(Box::new(iterator::FilteringIterator::new(
                 group_it, group_ok,
             )))
@@ -624,11 +853,9 @@ pub fn execute_segment<'a>(
                 return Ok(Box::new(iterator::EmptyIterator::new()));
             };
             let aut = automaton::prefix_automaton(prefix);
-            let entries = seg.terms_matching(fid, &aut)?;
-            let metas: Vec<(Vec<u8>, TermMeta)> =
-                entries.into_iter().map(|e| (e.term, e.meta)).collect();
+            let metas = seg.terms_matching_metas(fid, &aut)?;
             let scorer_for = make_scorer_for(seg, fid, scorer_kind);
-            multi::multi_term_union(seg, metas, scorer_for, fid)
+            multi::multi_term_union_metas(seg, metas, scorer_for, fid)
         }
         Query::Wildcard { field, pattern } => {
             let Some(fid) = seg.meta().field_by_name(field).map(|f| f.id) else {
@@ -639,11 +866,9 @@ pub fn execute_segment<'a>(
                     "wildcard pattern > 64 bytes".into(),
                 ));
             };
-            let entries = seg.terms_matching(fid, &aut)?;
-            let metas: Vec<(Vec<u8>, TermMeta)> =
-                entries.into_iter().map(|e| (e.term, e.meta)).collect();
+            let metas = seg.terms_matching_metas(fid, &aut)?;
             let scorer_for = make_scorer_for(seg, fid, scorer_kind);
-            multi::multi_term_union(seg, metas, scorer_for, fid)
+            multi::multi_term_union_metas(seg, metas, scorer_for, fid)
         }
         Query::Fuzzy {
             field,
@@ -655,28 +880,30 @@ pub fn execute_segment<'a>(
             };
             let term_str = String::from_utf8_lossy(term).into_owned();
             let aut = automaton::FuzzyAutomaton::new(&term_str, *max_edits);
-            let entries = seg.terms_matching(fid, &aut)?;
-            let metas: Vec<(Vec<u8>, TermMeta)> =
-                entries.into_iter().map(|e| (e.term, e.meta)).collect();
+            let metas = seg.terms_matching_metas(fid, &aut)?;
             let scorer_for = make_scorer_for(seg, fid, scorer_kind);
-            multi::multi_term_union(seg, metas, scorer_for, fid)
+            multi::multi_term_union_metas(seg, metas, scorer_for, fid)
         }
         Query::Regex { field, pattern } => {
             let Some(fid) = seg.meta().field_by_name(field).map(|f| f.id) else {
                 return Ok(Box::new(iterator::EmptyIterator::new()));
             };
-            // prepare 已校验 UTF-8 与可编译；此处再编译一次（PreparedQuery
-            // 为段无关克隆，不缓存 DFA——多段场景重复编译仅耗 CPU，M9 限制）
-            let pat = std::str::from_utf8(pattern).map_err(|_| {
-                ScrutariError::InvalidArgument("regex pattern must be valid UTF-8".into())
-            })?;
-            let aut =
-                automaton::RegexAutomaton::new(pat).map_err(ScrutariError::InvalidArgument)?;
-            let entries = seg.terms_matching(fid, &aut)?;
-            let metas: Vec<(Vec<u8>, TermMeta)> =
-                entries.into_iter().map(|e| (e.term, e.meta)).collect();
+            // P9：优先复用 prepare 缓存的自动机；无缓存时现场编译
+            let compiled;
+            let aut = match regex_aut {
+                Some(a) => a,
+                None => {
+                    let pat = std::str::from_utf8(pattern).map_err(|_| {
+                        ScrutariError::InvalidArgument("regex pattern must be valid UTF-8".into())
+                    })?;
+                    compiled = automaton::RegexAutomaton::new(pat)
+                        .map_err(ScrutariError::InvalidArgument)?;
+                    &compiled
+                }
+            };
+            let metas = seg.terms_matching_metas(fid, aut)?;
             let scorer_for = make_scorer_for(seg, fid, scorer_kind);
-            multi::multi_term_union(seg, metas, scorer_for, fid)
+            multi::multi_term_union_metas(seg, metas, scorer_for, fid)
         }
         Query::Range {
             field,
@@ -750,7 +977,7 @@ pub fn execute_segment<'a>(
                 return Ok(Box::new(iterator::EmptyIterator::new()));
             }
             if terms.len() == 1 {
-                return execute_segment(
+                return execute_segment_impl(
                     seg,
                     &Query::Term {
                         field: field.clone(),
@@ -758,6 +985,7 @@ pub fn execute_segment<'a>(
                         boost: 1.0,
                     },
                     scorer_kind,
+                    regex_aut,
                 );
             }
             let Some(fid) = seg.meta().field_by_name(field).map(|f| f.id) else {
@@ -770,23 +998,36 @@ pub fn execute_segment<'a>(
                 };
                 metas.push(m);
             }
+            // P12：lead 取 docs_count 最小的词（最少文档迭代；原固定首词，首词
+            // 高频时 lead 文档量巨大），follower 记录相对 lead 的词位偏移 delta。
+            let mut lead_idx = 0usize;
+            for (i, m) in metas.iter().enumerate() {
+                if m.docs_count < metas[lead_idx].docs_count {
+                    lead_idx = i;
+                }
+            }
             let lead = TermLeaf::new(
                 seg,
                 fid,
-                metas[0],
-                make_scorer_for(seg, fid, scorer_kind)(fid, &metas[0]),
+                metas[lead_idx],
+                make_scorer_for(seg, fid, scorer_kind)(fid, &metas[lead_idx]),
                 true,
             );
-            let mut followers: Vec<Box<dyn DocIterator + Send>> =
-                Vec::with_capacity(metas.len() - 1);
-            for m in &metas[1..] {
-                followers.push(Box::new(TermLeaf::new(
-                    seg,
-                    fid,
-                    *m,
-                    make_scorer_for(seg, fid, scorer_kind)(fid, m),
-                    true,
-                )));
+            let mut followers: Vec<(TermLeaf<'a>, i32)> = Vec::with_capacity(metas.len() - 1);
+            for (i, m) in metas.iter().enumerate() {
+                if i == lead_idx {
+                    continue;
+                }
+                followers.push((
+                    TermLeaf::new(
+                        seg,
+                        fid,
+                        *m,
+                        make_scorer_for(seg, fid, scorer_kind)(fid, m),
+                        true,
+                    ),
+                    i as i32 - lead_idx as i32,
+                ));
             }
             // M10d：phrase 评分上下文预计算（此前每 doc 重建 TermScorer：
             // field_stats + ln()；语义 = docs_with_term 取 docs_with_field）

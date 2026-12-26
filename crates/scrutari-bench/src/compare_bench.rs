@@ -384,6 +384,7 @@ fn mode_index(ds: &str, corpus: &Path, index_dir: &PathBuf, commit_every: usize)
         IndexOptions {
             segment_docs_max: commit_every,
             verify_checksums: false,
+            auto_merge: None,
         },
     )
     .expect("open");
@@ -486,6 +487,7 @@ fn open_index(ds: &str, index_dir: &Path) -> EasyIndex {
         IndexOptions {
             segment_docs_max: usize::MAX,
             verify_checksums: false,
+            auto_merge: None,
         },
     )
     .expect("reopen")

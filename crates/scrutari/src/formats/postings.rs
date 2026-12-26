@@ -14,7 +14,9 @@
 
 use crate::common::bitpack;
 use crate::common::checksum::crc32_extend;
-use crate::common::varint::{decode_var_u32_slice, encode_var_u32, encode_var_u32_slice};
+use crate::common::varint::{
+    decode_var_u32_slice, encode_var_u32, encode_var_u32_slice, skip_var_u32_slice,
+};
 use crate::directory::{FileSlice, IndexFileWriter};
 use crate::error::{Result, ScrutariError};
 use crate::formats::terms::TermMeta;
@@ -398,6 +400,11 @@ pub struct ByteWindow<'s> {
     buf: Vec<u8>,
     win_start: u64,
     win_len: usize,
+    /// P10：单次窗口读取上限（按 term 规模估计；默认 WINDOW_SIZE）。
+    /// 原实现固定读 256KB：merge 中大量 1~10 doc 的 term（pk/num/price）
+    /// 每 term 都 pread+清零 256KB → 内存放大 1e4 倍（perf：_copy_to_iter
+    /// 20.6% + memset 7.4%）。按 meta 估计流大小后读放大消除。
+    cap: usize,
 }
 
 /// 窗口默认容量。
@@ -414,7 +421,15 @@ impl<'s> ByteWindow<'s> {
             buf: Vec::new(),
             win_start: 0,
             win_len: 0,
+            cap: WINDOW_SIZE,
         }
+    }
+
+    /// P10：带读取上限的窗口（`cap` 按 term 流字节数估计，上限 WINDOW_SIZE）。
+    pub fn with_cap(slice: &'s FileSlice, cap: usize) -> Self {
+        let mut w = Self::new(slice);
+        w.cap = cap.clamp(256, WINDOW_SIZE);
+        w
     }
 
     /// 确保绝对区间 [off, off+len) 可读；成功后可用 [`view`](Self::view) 读取。
@@ -431,10 +446,11 @@ impl<'s> ByteWindow<'s> {
         if off >= self.win_start && (off + len as u64) <= (self.win_start + self.win_len as u64) {
             return Ok(());
         }
-        let want = len.max(WINDOW_SIZE).min((avail - off) as usize);
-        self.buf.clear();
-        self.buf.resize(want, 0);
-        self.slice.read_at(off, &mut self.buf)?;
+        let want = len.max(self.cap).min((avail - off) as usize);
+        if self.buf.len() < want {
+            self.buf.resize(want, 0); // 仅扩容时清零一次（避免每次重载 memset）
+        }
+        self.slice.read_at(off, &mut self.buf[..want])?;
         self.win_start = off;
         self.win_len = want;
         Ok(())
@@ -483,9 +499,17 @@ pub struct PostingsIter<'s> {
     /// 已解码的 doc 总数（跨块累计，顺序推进终止条件）。
     docs_decoded: usize,
     done: bool,
-    /// 当前 doc 的位置切片范围。
-    cur_pos_range: (usize, usize),
-    cur_off_range: (usize, usize),
+    /// 当前 doc 在块内的下标与 freq（P5 惰性 pos/pay：range 延迟到访问时计算）。
+    cur_bi: usize,
+    cur_freq: u32,
+    /// 当前块 pos/pay 尚未解码（P5）：仅记录了块在流中的起始偏移。
+    pos_pending: bool,
+    pay_pending: bool,
+    pos_block_off: u64,
+    pay_block_off: u64,
+    /// P12：skip 数组整块缓存（首次 seek/skip 读入；原每次二分 read_skip_entry
+    /// 都借 doc 窗口 ensure，在 doc 块区与 skip 区之间来回 pread 抖动）。
+    skip_arr: Option<Vec<u8>>,
 }
 
 impl<'s> PostingsIter<'s> {
@@ -498,10 +522,16 @@ impl<'s> PostingsIter<'s> {
         has_pos: bool,
         has_off: bool,
     ) -> Self {
+        // P10：按 term 元数据估计三流字节数，作为窗口读取上限（消除小 term
+        // 每次 pread/清零 256KB 的放大；大 term 仍用完整 256KB 窗口顺序读）
+        let nblocks = (meta.docs_count as usize).div_ceil(DOCS_PER_BLOCK);
+        let doc_cap = (meta.docs_count as usize) * 3 + nblocks * 64 + 256;
+        let pos_cap = (meta.freq_sum as usize) * 2 + nblocks * 64 + 256;
+        let pay_cap = (meta.freq_sum as usize) * 5 + nblocks * 64 + 256;
         PostingsIter {
-            doc_w: ByteWindow::new(doc_slice),
-            pos_w: pos_slice.map(ByteWindow::new),
-            pay_w: pay_slice.map(ByteWindow::new),
+            doc_w: ByteWindow::with_cap(doc_slice, doc_cap),
+            pos_w: pos_slice.map(|s| ByteWindow::with_cap(s, pos_cap)),
+            pay_w: pay_slice.map(|s| ByteWindow::with_cap(s, pay_cap)),
             meta,
             has_pos,
             has_off,
@@ -520,8 +550,13 @@ impl<'s> PostingsIter<'s> {
             scratch_occ: Vec::new(),
             docs_decoded: 0,
             done: false,
-            cur_pos_range: (0, 0),
-            cur_off_range: (0, 0),
+            cur_bi: 0,
+            cur_freq: 0,
+            pos_pending: false,
+            pay_pending: false,
+            pos_block_off: 0,
+            pay_block_off: 0,
+            skip_arr: None,
         }
     }
 
@@ -619,7 +654,8 @@ impl<'s> PostingsIter<'s> {
                 }
             }
         }
-        // pos 块（与 doc 块 1:1）
+        // pos 块（与 doc 块 1:1）：P5 惰性解码——只扫描 varint 求块长跳过，
+        // 实际解码推迟到 positions() 首次访问（打分/合取/并集路径从不读位置）。
         if self.has_pos {
             let occ_total: usize = freqs.iter().map(|&f| f as usize).sum();
             let pw = self.pos_w.as_mut().expect("pos window");
@@ -627,32 +663,21 @@ impl<'s> PostingsIter<'s> {
             let occ_avail = (pw.slice_len() - self.pos_cur - 2) as usize;
             let want = (occ_total * 5 + 8).min(occ_avail);
             pw.ensure(self.pos_cur + 2, want)?;
-            let mut deltas = std::mem::take(&mut self.scratch_occ);
-            deltas.clear();
-            deltas.resize(occ_total, 0u32);
             let used;
             {
                 let data = pw.view(self.pos_cur + 2, want);
-                used = decode_var_u32_slice(data, occ_total, &mut deltas);
+                used = skip_var_u32_slice(data, occ_total);
             }
-            self.block_pos.clear();
-            self.block_pos_start.clear();
-            let mut d = 0usize;
-            for &f in &freqs {
-                self.block_pos_start.push(self.block_pos.len());
-                let mut prev: u32 = 0; // per-doc restart（与写侧一致）
-                for _ in 0..f {
-                    let p = prev.wrapping_add(deltas[d]);
-                    d += 1;
-                    self.block_pos.push(p);
-                    prev = p;
-                }
+            debug_assert_ne!(used, usize::MAX, "pos skip failed");
+            if used == usize::MAX {
+                self.done = true;
+                return Ok(false);
             }
-            debug_assert_eq!(d, occ_total);
+            self.pos_block_off = self.pos_cur;
+            self.pos_pending = true;
             self.pos_cur += (2 + used) as u64;
-            self.scratch_occ = deltas;
         }
-        // pay 块（与 doc 块 1:1）
+        // pay 块（与 doc 块 1:1）：同 pos，惰性解码。
         if self.has_off {
             let occ_total: usize = freqs.iter().map(|&f| f as usize).sum();
             let pw = self.pay_w.as_mut().expect("pay window");
@@ -660,30 +685,19 @@ impl<'s> PostingsIter<'s> {
             let occ_avail = (pw.slice_len() - self.pay_cur - 2) as usize;
             let want = (occ_total * 2 * 5 + 8).min(occ_avail);
             pw.ensure(self.pay_cur + 2, want)?;
-            let mut vals = std::mem::take(&mut self.scratch_occ);
-            vals.clear();
-            vals.resize(occ_total * 2, 0u32);
             let used;
             {
                 let data = pw.view(self.pay_cur + 2, want);
-                used = decode_var_u32_slice(data, occ_total * 2, &mut vals);
+                used = skip_var_u32_slice(data, occ_total * 2);
             }
-            self.block_off.clear();
-            self.block_off_start.clear();
-            let mut v = 0usize;
-            for &f in &freqs {
-                self.block_off_start.push(self.block_off.len());
-                let mut prev_end: u32 = 0; // per-doc restart（与写侧一致）
-                for _ in 0..f {
-                    let start = prev_end.wrapping_add(vals[v]);
-                    let end = start + vals[v + 1];
-                    v += 2;
-                    self.block_off.push((start, end));
-                    prev_end = end;
-                }
+            debug_assert_ne!(used, usize::MAX, "pay skip failed");
+            if used == usize::MAX {
+                self.done = true;
+                return Ok(false);
             }
+            self.pay_block_off = self.pay_cur;
+            self.pay_pending = true;
             self.pay_cur += (2 + used) as u64;
-            self.scratch_occ = vals;
         }
         self.docs = docs;
         self.freqs = freqs;
@@ -707,18 +721,8 @@ impl<'s> PostingsIter<'s> {
         let bi = self.bi;
         let doc = self.docs[bi];
         let freq = self.freqs[bi];
-        self.cur_pos_range = if self.has_pos {
-            let s = self.block_pos_start[bi];
-            (s, s + freq as usize)
-        } else {
-            (0, 0)
-        };
-        self.cur_off_range = if self.has_off {
-            let s = self.block_off_start[bi];
-            (s, s + freq as usize)
-        } else {
-            (0, 0)
-        };
+        self.cur_bi = bi;
+        self.cur_freq = freq;
         self.bi += 1;
         Some((doc, freq))
     }
@@ -745,18 +749,8 @@ impl<'s> PostingsIter<'s> {
                     let bi = self.bi;
                     let doc = self.docs[bi];
                     let freq = self.freqs[bi];
-                    self.cur_pos_range = if self.has_pos {
-                        let s = self.block_pos_start[bi];
-                        (s, s + freq as usize)
-                    } else {
-                        (0, 0)
-                    };
-                    self.cur_off_range = if self.has_off {
-                        let s = self.block_off_start[bi];
-                        (s, s + freq as usize)
-                    } else {
-                        (0, 0)
-                    };
+                    self.cur_bi = bi;
+                    self.cur_freq = freq;
                     self.bi += 1;
                     return Ok(Some((doc, freq)));
                 }
@@ -775,17 +769,14 @@ impl<'s> PostingsIter<'s> {
             self.decode_next_block()?;
             return Ok(self.scan_block(target));
         }
-        // 读取 skip 数组
-        let n_off = self.meta.skip_start;
-        self.doc_w.ensure(n_off, 4)?;
-        let hdr = self.doc_w.view(n_off, 4).to_vec();
-        let num_blocks = u32::from_le_bytes(hdr[0..4].try_into().expect("4 bytes")) as usize;
+        // 读取 skip 数组（P12：整块缓存，首次读入后零窗口切换）
+        let num_blocks = self.ensure_skip_arr()?;
         // 二分：首个 last_doc >= target 的块
         let mut lo = 0usize;
         let mut hi = num_blocks;
         while lo < hi {
             let mid = (lo + hi) / 2;
-            let e = self.read_skip_entry(n_off, mid);
+            let e = self.read_skip_entry(0, mid);
             if e.0 >= target {
                 hi = mid;
             } else {
@@ -796,11 +787,11 @@ impl<'s> PostingsIter<'s> {
             self.done = true;
             return Ok(None);
         }
-        let entry = self.read_skip_entry(n_off, lo);
+        let entry = self.read_skip_entry(0, lo);
         let base = if lo == 0 {
             0
         } else {
-            self.read_skip_entry(n_off, lo - 1).0
+            self.read_skip_entry(0, lo - 1).0
         };
         self.block_base = base;
         self.doc_cur = entry.1;
@@ -824,18 +815,8 @@ impl<'s> PostingsIter<'s> {
         let bi = idx;
         let doc = self.docs[bi];
         let freq = self.freqs[bi];
-        self.cur_pos_range = if self.has_pos {
-            let s = self.block_pos_start[bi];
-            (s, s + freq as usize)
-        } else {
-            (0, 0)
-        };
-        self.cur_off_range = if self.has_off {
-            let s = self.block_off_start[bi];
-            (s, s + freq as usize)
-        } else {
-            (0, 0)
-        };
+        self.cur_bi = bi;
+        self.cur_freq = freq;
         self.bi += 1;
         Some((doc, freq))
     }
@@ -877,23 +858,18 @@ impl<'s> PostingsIter<'s> {
             // 单块（≤128 docs）：无逐块元数据——保守 Continue（整块代价小）
             return Ok(SkipPrune::Continue);
         }
-        let n_off = self.meta.skip_start;
-        self.doc_w.ensure(n_off, 4)?;
-        let num_blocks = {
-            let hdr = self.doc_w.view(n_off, 4);
-            u32::from_le_bytes(hdr[0..4].try_into().expect("4 bytes")) as usize
-        };
+        let num_blocks = self.ensure_skip_arr()?;
         // 当前块下标 = 已解码 doc 总数 − 当前块内 doc 数，再除块长
         let cur_block = (self.docs_decoded - self.docs.len()) / DOCS_PER_BLOCK;
         if cur_block < num_blocks {
-            let e = self.read_skip_entry(n_off, cur_block);
+            let e = self.read_skip_entry(0, cur_block);
             if ub_of(e.4, e.5) > theta {
                 return Ok(SkipPrune::Continue);
             }
         }
         let mut prev_last = 0u32;
         for idx in 0..num_blocks {
-            let e = self.read_skip_entry(n_off, idx);
+            let e = self.read_skip_entry(0, idx);
             let first = if idx == 0 { 0 } else { prev_last + 1 };
             prev_last = e.0;
             if first <= cur_doc {
@@ -919,12 +895,42 @@ impl<'s> PostingsIter<'s> {
         self.docs.get(i).map(|&d| (d, self.freqs[i]))
     }
 
-    fn read_skip_entry(&mut self, skip_off: u64, idx: usize) -> (u32, u64, u64, u64, u32, u32) {
-        let at = skip_off + 4 + (idx * SKIP_ENTRY_LEN) as u64;
-        self.doc_w
-            .ensure(at, SKIP_ENTRY_LEN)
+    /// P12：把整张 skip 数组一次读入 `skip_arr`（缓存），返回块数。
+    ///
+    /// 原实现每次 `read_skip_entry` 都在 doc 窗口上 `ensure(at, 36)`：seek 的
+    /// 二分循环反复把窗口在 doc 块区与文件尾部 skip 区之间来回切（fs 下每切
+    /// 一次 = 一次 pread）。缓存后每个迭代器最多一次 skip 区读取。
+    fn ensure_skip_arr(&mut self) -> Result<usize> {
+        if self.skip_arr.is_none() {
+            let n_off = self.meta.skip_start;
+            self.doc_w.ensure(n_off, 4)?;
+            let num = {
+                let hdr = self.doc_w.view(n_off, 4);
+                u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize
+            };
+            let total = 4 + num * SKIP_ENTRY_LEN;
+            self.doc_w.ensure(n_off, total)?;
+            self.skip_arr = Some(self.doc_w.view(n_off, total).to_vec());
+        }
+        let arr = self.skip_arr.as_deref().unwrap_or(&[]);
+        Ok(u32::from_le_bytes([
+            *arr.first().unwrap_or(&0),
+            *arr.get(1).unwrap_or(&0),
+            *arr.get(2).unwrap_or(&0),
+            *arr.get(3).unwrap_or(&0),
+        ]) as usize)
+    }
+
+    fn read_skip_entry(&mut self, _skip_off: u64, idx: usize) -> (u32, u64, u64, u64, u32, u32) {
+        if let Err(_e) = self.ensure_skip_arr() {
+            // 与旧实现一致：越界/损坏由调用侧 expect 兜底
+        }
+        let at = 4 + idx * SKIP_ENTRY_LEN;
+        let v = self
+            .skip_arr
+            .as_deref()
+            .and_then(|a| a.get(at..at + SKIP_ENTRY_LEN))
             .expect("skip entry in bounds");
-        let v = self.doc_w.view(at, SKIP_ENTRY_LEN);
         (
             u32::from_le_bytes([v[0], v[1], v[2], v[3]]),
             u64::from_le_bytes(v[4..12].try_into().expect("8 bytes")),
@@ -935,25 +941,178 @@ impl<'s> PostingsIter<'s> {
         )
     }
 
-    /// 当前 doc 的位置序列（须在 advance/seek 之后调用）。
-    pub fn positions(&self) -> Option<&[u32]> {
+    /// 按需解码当前块的 pos 块（P5：首次 positions() 访问时调用）。
+    ///
+    /// P12：varint 直接解进 `block_pos`（复用缓冲），随后原地按 doc 分段做
+    /// delta 前缀和；省掉 scratch_occ 中转与逐 occurrence push。
+    fn decode_pos_block(&mut self) -> bool {
+        if !self.pos_pending {
+            return true;
+        }
+        let occ_total: usize = self.freqs.iter().map(|&f| f as usize).sum();
+        let off = self.pos_block_off;
+        let pw = self.pos_w.as_mut().expect("pos window");
+        if pw.ensure(off, 2).is_err() {
+            return false;
+        }
+        let occ_avail = (pw.slice_len() - off - 2) as usize;
+        let want = (occ_total * 5 + 8).min(occ_avail);
+        if pw.ensure(off + 2, want).is_err() {
+            return false;
+        }
+        let mut pos = std::mem::take(&mut self.block_pos);
+        pos.clear();
+        pos.resize(occ_total, 0u32);
+        let used;
+        {
+            let data = pw.view(off + 2, want);
+            used = decode_var_u32_slice(data, occ_total, &mut pos);
+        }
+        if used == usize::MAX {
+            self.block_pos = pos;
+            return false;
+        }
+        self.block_pos_start.clear();
+        let mut d = 0usize;
+        for &f in &self.freqs {
+            self.block_pos_start.push(d);
+            let mut prev: u32 = 0; // per-doc restart（与写侧一致）
+            let end = d + f as usize;
+            for slot in pos[d..end].iter_mut() {
+                let p = prev.wrapping_add(*slot);
+                *slot = p;
+                prev = p;
+            }
+            d = end;
+        }
+        self.block_pos = pos;
+        self.pos_pending = false;
+        true
+    }
+
+    /// 按需解码当前块的 pay 块（P5：首次 offsets() 访问时调用）。
+    fn decode_pay_block(&mut self) -> bool {
+        if !self.pay_pending {
+            return true;
+        }
+        let occ_total: usize = self.freqs.iter().map(|&f| f as usize).sum();
+        let off = self.pay_block_off;
+        let pw = self.pay_w.as_mut().expect("pay window");
+        if pw.ensure(off, 2).is_err() {
+            return false;
+        }
+        let occ_avail = (pw.slice_len() - off - 2) as usize;
+        let want = (occ_total * 2 * 5 + 8).min(occ_avail);
+        if pw.ensure(off + 2, want).is_err() {
+            return false;
+        }
+        let mut vals = std::mem::take(&mut self.scratch_occ);
+        vals.clear();
+        vals.resize(occ_total * 2, 0u32);
+        let used;
+        {
+            let data = pw.view(off + 2, want);
+            used = decode_var_u32_slice(data, occ_total * 2, &mut vals);
+        }
+        if used == usize::MAX {
+            self.scratch_occ = vals;
+            return false;
+        }
+        self.block_off.clear();
+        self.block_off_start.clear();
+        let mut v = 0usize;
+        for &f in &self.freqs {
+            self.block_off_start.push(self.block_off.len());
+            let mut prev_end: u32 = 0; // per-doc restart（与写侧一致）
+            for _ in 0..f {
+                let start = prev_end.wrapping_add(vals[v]);
+                let end = start + vals[v + 1];
+                v += 2;
+                self.block_off.push((start, end));
+                prev_end = end;
+            }
+        }
+        self.scratch_occ = vals;
+        self.pay_pending = false;
+        true
+    }
+
+    /// 当前 doc 的位置序列（须在 advance/seek 之后调用；P5 按需解码当前块）。
+    pub fn positions(&mut self) -> Option<&[u32]> {
         if !self.has_pos {
             return None;
         }
-        Some(&self.block_pos[self.cur_pos_range.0..self.cur_pos_range.1])
+        if self.pos_pending && !self.decode_pos_block() {
+            return None;
+        }
+        let s = self.block_pos_start[self.cur_bi];
+        Some(&self.block_pos[s..s + self.cur_freq as usize])
     }
 
-    /// 当前 doc 的 offsets 序列。
-    pub fn offsets(&self) -> Option<&[(u32, u32)]> {
+    /// 当前 doc 的 offsets 序列（P5 按需解码当前块）。
+    pub fn offsets(&mut self) -> Option<&[(u32, u32)]> {
         if !self.has_off {
             return None;
         }
-        Some(&self.block_off[self.cur_off_range.0..self.cur_off_range.1])
+        if self.pay_pending && !self.decode_pay_block() {
+            return None;
+        }
+        let s = self.block_off_start[self.cur_bi];
+        Some(&self.block_off[s..s + self.cur_freq as usize])
+    }
+
+    /// 同时取当前 doc 的 positions 与 offsets（merge 用：两切片分属不同字段，
+    /// 可同时保持借用）。
+    pub fn positions_and_offsets(&mut self) -> (Option<&[u32]>, Option<&[(u32, u32)]>) {
+        if self.has_pos && self.pos_pending {
+            self.decode_pos_block();
+        }
+        if self.has_off && self.pay_pending {
+            self.decode_pay_block();
+        }
+        let p = if self.has_pos {
+            let s = self.block_pos_start[self.cur_bi];
+            Some(&self.block_pos[s..s + self.cur_freq as usize])
+        } else {
+            None
+        };
+        let o = if self.has_off {
+            let s = self.block_off_start[self.cur_bi];
+            Some(&self.block_off[s..s + self.cur_freq as usize])
+        } else {
+            None
+        };
+        (p, o)
     }
 
     /// term 元信息。
     pub fn meta(&self) -> &TermMeta {
         &self.meta
+    }
+
+    /// P9：当前已解码块的末 doc（无块返回 u32::MAX）。
+    pub fn cur_block_last(&self) -> u32 {
+        self.docs.last().copied().unwrap_or(u32::MAX)
+    }
+
+    /// P9：当前已解码块的块号（无块返回 usize::MAX）。
+    pub fn cur_block_id(&self) -> usize {
+        if self.docs.is_empty() {
+            usize::MAX
+        } else {
+            (self.docs_decoded - self.docs.len()) / DOCS_PER_BLOCK
+        }
+    }
+
+    /// P9：当前块的 `(max_freq, min_len)`（取自 skip 数组；单块 term 返回
+    /// None，调用方用全局上界）。并集 block-max WAND 的块上界来源。
+    pub fn cur_block_meta(&mut self) -> Option<(u32, u32)> {
+        if self.meta.skip_start == 0 || self.docs.is_empty() {
+            return None;
+        }
+        let blk = (self.docs_decoded - self.docs.len()) / DOCS_PER_BLOCK;
+        let e = self.read_skip_entry(self.meta.skip_start, blk);
+        Some((e.4, e.5))
     }
 }
 

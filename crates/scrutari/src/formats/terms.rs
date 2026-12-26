@@ -199,6 +199,66 @@ pub struct TermEntry {
     pub meta: TermMeta,
 }
 
+/// P6：零分配遍历已读入的块字节（见 [`TermsReader::read_block_bytes`]）：
+/// 逐 term 回调 `f(term, meta)`，term 复用 `term_buf`（前缀 + 后缀拼装）。
+/// 返回 (field_id, term 数)。
+pub fn visit_block(
+    data: &[u8],
+    term_buf: &mut Vec<u8>,
+    mut f: impl FnMut(&[u8], TermMeta),
+) -> Result<(u32, usize)> {
+    if data.len() < 8 {
+        return Err(ScrutariError::corrupted_msg("term block too short"));
+    }
+    let field_id = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+    let count = u16::from_le_bytes([data[4], data[5]]) as usize;
+    let prefix_len = u16::from_le_bytes([data[6], data[7]]) as usize;
+    let mut off = 8;
+    let prefix = data
+        .get(off..off + prefix_len)
+        .ok_or_else(|| ScrutariError::corrupted_msg("term block prefix bounds"))?;
+    off += prefix_len;
+    let mut acc = DecodedAnchors::default();
+    for _ in 0..count {
+        let (suffix_len, used) = decode_var_u64(data, off);
+        if used == 0 {
+            return Err(ScrutariError::corrupted_msg("term suffix len"));
+        }
+        off += used;
+        let suffix = data
+            .get(off..off + suffix_len as usize)
+            .ok_or_else(|| ScrutariError::corrupted_msg("term suffix bounds"))?;
+        off += suffix_len as usize;
+        term_buf.clear();
+        term_buf.extend_from_slice(prefix);
+        term_buf.extend_from_slice(suffix);
+        let (docs_count, u1) = decode_var_u64(data, off);
+        let (freq_minus, u2) = decode_var_u64(data, off + u1);
+        let (d_doc, u3) = decode_var_u64(data, off + u1 + u2);
+        let (d_pos, u4) = decode_var_u64(data, off + u1 + u2 + u3);
+        let (d_pay, u5) = decode_var_u64(data, off + u1 + u2 + u3 + u4);
+        let (d_skip_z, u6) = decode_var_u64(data, off + u1 + u2 + u3 + u4 + u5);
+        if u6 == 0 {
+            return Err(ScrutariError::corrupted_msg("term meta truncated"));
+        }
+        off += u1 + u2 + u3 + u4 + u5 + u6;
+        acc.skip_start += crate::common::varint::zigzag_decode(d_skip_z);
+        let meta = TermMeta {
+            docs_count: docs_count as u32,
+            freq_sum: freq_minus + docs_count,
+            doc_start: acc.doc_start + d_doc,
+            pos_start: acc.pos_start + d_pos,
+            pay_start: acc.pay_start + d_pay,
+            skip_start: acc.skip_start as u64,
+        };
+        acc.doc_start += d_doc;
+        acc.pos_start += d_pos;
+        acc.pay_start += d_pay;
+        f(term_buf, meta);
+    }
+    Ok((field_id, count))
+}
+
 impl TermsReader {
     /// 从文件切片打开（校验头尾后解析块索引）。
     pub fn open(slice: &FileSlice, verify: bool) -> Result<Self> {
@@ -234,6 +294,13 @@ impl TermsReader {
 
     /// 读取并解码一个块（全部 term）。
     pub fn block(&self, block_idx: usize) -> Result<(u32, Vec<TermEntry>)> {
+        let mut data = Vec::new();
+        self.read_block_bytes(block_idx, &mut data)?;
+        Self::decode_block(&data)
+    }
+
+    /// P6：把块原始字节读入复用缓冲（零分配；配合 [`visit_block`] 零 per-term 分配）。
+    pub fn read_block_bytes(&self, block_idx: usize, buf: &mut Vec<u8>) -> Result<()> {
         let off = *self.block_offsets.get(block_idx).ok_or_else(|| {
             ScrutariError::CorruptedMsg(format!("term block {block_idx} out of range"))
         })?;
@@ -242,9 +309,10 @@ impl TermsReader {
             .get(block_idx + 1)
             .copied()
             .unwrap_or(self.slice.len());
-        let mut data = vec![0u8; (end - off) as usize];
-        self.slice.read_at(off, &mut data)?;
-        Self::decode_block(&data)
+        buf.clear();
+        buf.resize((end - off) as usize, 0);
+        self.slice.read_at(off, buf)?;
+        Ok(())
     }
 
     /// 块总数。

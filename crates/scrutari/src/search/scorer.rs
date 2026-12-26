@@ -177,6 +177,23 @@ impl<'a> TermScorerCtx<'a> {
         self.idf * (BM25_K1 + 1.0) * self.boost
     }
 
+    /// P9 block-max：单块分数上界 `boost·idf·core(max_freq, min_len)`（与
+    /// [`block_ub_of`](Self::block_ub_of) 逐位一致；并集 block-max WAND 热路径
+    /// 直接调用，免闭包间接跳转）。
+    #[inline]
+    pub fn block_ub(&self, max_freq: u32, min_len: u32) -> f32 {
+        let f = max_freq as f32;
+        let len = (min_len as f32).max(1.0);
+        match self.kind {
+            ScorerKind::None => 0.0,
+            ScorerKind::Bm25 => {
+                let nt = 1.0 - BM25_B + BM25_B * len * self.avg_len_inv;
+                self.boost * self.idf * (f * (BM25_K1 + 1.0)) / (f + BM25_K1 * nt)
+            }
+            ScorerKind::TfIdf => self.boost * self.idf * f.sqrt() / len.max(1.0).sqrt(),
+        }
+    }
+
     /// M10 block-max：块分数上界闭包 `ub(max_freq, min_len)`——
     /// `boost·idf·core(f, len)`（core 对 f 单调增、对 len 单调减 →
     /// 块内任何 doc 分数 ≤ ub，严格）。供 skip 块剪枝（postings 层经

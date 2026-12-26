@@ -45,6 +45,17 @@ impl EasyIndex {
         Ok(EasyIndex { writer, schema })
     }
 
+    /// P13：以 mmap 目录打开（查询热路径推荐；fs 目录逐块 pread，mmap
+    /// 零拷贝读）。写侧仍可用 `open` + `FsDirectory`。
+    pub fn open_mmap(
+        root: impl Into<std::path::PathBuf>,
+        schema: Schema,
+        options: IndexOptions,
+    ) -> Result<Self> {
+        let dir = scrutari::directory::MmapDirectory::new(root)?;
+        Self::open(Box::new(dir), schema, options)
+    }
+
     /// schema（只读）。
     pub fn schema(&self) -> &Schema {
         &self.schema
@@ -72,6 +83,11 @@ impl EasyIndex {
     pub fn searcher(&self) -> Result<crate::reader::EasyReader> {
         let reader = self.writer.open_reader()?;
         Ok(crate::reader::EasyReader::new(reader, self.schema.clone()))
+    }
+
+    /// P14：等待后台 auto-merge 完成（同步点；未启用后台策略立即返回）。
+    pub fn wait_background_merge(&self) {
+        self.writer.wait_background_merge();
     }
 
     /// 合并段（透传核心 consolidation；M5c）。
@@ -450,6 +466,41 @@ mod tests {
         w.commit().unwrap();
         let r = idx.reader().unwrap();
         assert_eq!(r.snapshot().live_doc_count(), 2);
+    }
+
+    /// P13：`open_mmap` 便捷构造（写 fs → 读 mmap）往返。
+    #[test]
+    fn test_easy_open_mmap_roundtrip() {
+        let tmp = tempfile::tempdir().unwrap();
+        {
+            let idx = EasyIndex::open(
+                Box::new(scrutari::directory::FsDirectory::new(tmp.path()).unwrap()),
+                schema(),
+                IndexOptions::default(),
+            )
+            .unwrap();
+            let mut w = idx.writer();
+            w.add_document(
+                &Document::new()
+                    .text("pk", "k1")
+                    .text("title", "hello world"),
+            )
+            .unwrap();
+            w.commit().unwrap();
+        }
+        let idx = EasyIndex::open_mmap(tmp.path(), schema(), IndexOptions::default()).unwrap();
+        let s = idx.searcher().unwrap();
+        let hits = s
+            .search(
+                &scrutari::search::Query::Term {
+                    field: "title".into(),
+                    term: b"hello".to_vec(),
+                    boost: 1.0,
+                },
+                &scrutari::search::SearchOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(hits.len(), 1);
     }
 }
 

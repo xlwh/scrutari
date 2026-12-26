@@ -300,6 +300,7 @@ fn build_two_seg(top_k_test: bool) -> IndexReader {
         IndexOptions {
             segment_docs_max: 20,
             verify_checksums: false,
+            auto_merge: None,
         },
     )
     .unwrap();

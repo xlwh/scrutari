@@ -95,7 +95,11 @@ pub struct StandardStream {
     stemmer: Option<Stemmer>,
     stopwords: HashSet<Vec<u8>>,
     text: String,
+    /// 非 ASCII 路径的预切分段（复用容量）。
     segments: Vec<(usize, usize)>,
+    /// ASCII 快路径：逐段惰性扫描游标（免 segments Vec + split_word_bounds）。
+    ascii_mode: bool,
+    byte_pos: usize,
     seg_idx: usize,
     position: u32,
     token: Token,
@@ -131,11 +135,90 @@ impl StandardStream {
             stopwords,
             text: String::new(),
             segments: Vec::new(),
+            ascii_mode: false,
+            byte_pos: 0,
             seg_idx: 0,
             position: 0,
             token: Token::default(),
             word_buf: String::new(),
         }
+    }
+
+    /// P7：ASCII 词边界扫描（与 UAX#29 `split_word_bounds` + 含字母数字过滤
+    /// 逐字节等价：ASCII 无 Extend/Format/ZWJ/Hebrew/Katakana/Regional 类别）。
+    ///
+    /// 核心规则：字母数字 `_` 相连（WB5/8/9/10/13a/13b）；mid 字符
+    /// `.'` 在 字母-字母 / 数字-数字 之间连接（WB6/7/11/12），`:` 仅字母-字母，
+    /// `,` `;` 仅数字-数字；返回下一个含字母数字的段（无则 None）。
+    fn ascii_next_word(bytes: &[u8], pos: &mut usize) -> Option<(usize, usize)> {
+        #[inline]
+        fn is_letter(b: u8) -> bool {
+            b.is_ascii_alphabetic()
+        }
+        #[inline]
+        fn is_digit(b: u8) -> bool {
+            b.is_ascii_digit()
+        }
+        #[inline]
+        fn is_mid(b: u8) -> bool {
+            matches!(b, b'.' | b'\'' | b':' | b',' | b';')
+        }
+        let n = bytes.len();
+        let mut i = *pos;
+        while i < n {
+            let c = bytes[i];
+            if is_mid(c) {
+                // mid 不能作为段首（前一个字符已断开）→ 单字符成段被过滤
+                i += 1;
+                continue;
+            }
+            if !(c.is_ascii_alphanumeric() || c == b'_') {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            let mut end = i + 1;
+            let mut has_alnum = c.is_ascii_alphanumeric();
+            loop {
+                if end >= n {
+                    break;
+                }
+                let ch = bytes[end];
+                if ch.is_ascii_alphanumeric() || ch == b'_' {
+                    // 核心字符与 `_`（ExtendNumLet）相连（WB13a/13b）
+                    end += 1;
+                    if ch.is_ascii_alphanumeric() {
+                        has_alnum = true;
+                    }
+                    continue;
+                }
+                // 尝试把 mid 与其右字符一起并入
+                let right = if end + 1 < n { bytes[end + 1] } else { break };
+                let left = bytes[end - 1];
+                let join = match ch {
+                    b'.' | b'\'' => {
+                        (is_letter(left) && is_letter(right))
+                            || (is_digit(left) && is_digit(right))
+                    }
+                    b':' => is_letter(left) && is_letter(right),
+                    b',' | b';' => is_digit(left) && is_digit(right),
+                    _ => false,
+                };
+                if join {
+                    end += 2;
+                    has_alnum = true;
+                } else {
+                    break;
+                }
+            }
+            i = end;
+            if has_alnum {
+                *pos = i;
+                return Some((start, end));
+            }
+        }
+        *pos = i;
+        None
     }
 
     /// 处理单段：NFC → case → accent → stopword 判断（返回 None 表示丢弃）。
@@ -144,6 +227,19 @@ impl StandardStream {
         stopwords: &HashSet<Vec<u8>>,
         seg: &str,
     ) -> Option<String> {
+        // P3 原型：纯 ASCII 段快路径。ASCII 无组合字符 → NFC/去音标均为恒等；
+        // Unicode to_lowercase/to_uppercase 对 ASCII 与 to_ascii_* 逐字节等价。
+        if seg.is_ascii() {
+            let word = match opts.case {
+                CaseConvert::Lower => seg.to_ascii_lowercase(),
+                CaseConvert::Upper => seg.to_ascii_uppercase(),
+                CaseConvert::None => seg.to_string(),
+            };
+            if stopwords.contains(word.as_bytes()) {
+                return None;
+            }
+            return Some(word);
+        }
         let mut word: String = seg.nfc().collect();
         match opts.case {
             CaseConvert::Lower => word = word.to_lowercase(),
@@ -182,48 +278,96 @@ fn strip_nonspacing_marks(s: &str) -> String {
 
 impl TokenStream for StandardStream {
     fn reset(&mut self, text: &[u8]) -> bool {
-        self.text = String::from_utf8_lossy(text).into_owned();
-        self.segments = self
-            .text
-            .split_word_bounds()
-            .filter(|seg| seg.chars().any(char::is_alphanumeric))
-            .map(|seg| {
-                let start = seg.as_ptr() as usize - self.text.as_ptr() as usize;
-                (start, start + seg.len())
-            })
-            .collect();
+        // P7：复用 text 缓冲（免每字段每 doc 一次 String 分配与拷贝）
+        self.text.clear();
+        match std::str::from_utf8(text) {
+            Ok(s) => self.text.push_str(s),
+            Err(_) => self.text.push_str(&String::from_utf8_lossy(text)),
+        }
+        self.ascii_mode = self.text.is_ascii();
         self.seg_idx = 0;
+        self.byte_pos = 0;
         self.position = 0;
+        self.token.term.clear();
+        if !self.ascii_mode {
+            self.segments.clear();
+            let base = self.text.as_ptr() as usize;
+            for seg in self.text.split_word_bounds() {
+                if seg.chars().any(char::is_alphanumeric) {
+                    let start = seg.as_ptr() as usize - base;
+                    self.segments.push((start, start + seg.len()));
+                }
+            }
+        }
         true
     }
 
     fn next(&mut self) -> Option<&Token> {
-        while self.seg_idx < self.segments.len() {
-            let (start, end) = self.segments[self.seg_idx];
-            self.seg_idx += 1;
-            let seg = &self.text[start..end];
-            let Some(word) = Self::process_term(&self.opts, &self.stopwords, seg) else {
-                continue;
-            };
-            let term: Vec<u8> = match &self.stemmer {
-                Some(stemmer) => {
-                    self.word_buf.clear();
-                    self.word_buf.push_str(&stemmer.stem(&word));
-                    self.word_buf.as_bytes().to_vec()
+        loop {
+            let (start, end) = if self.ascii_mode {
+                let mut bp = self.byte_pos;
+                match Self::ascii_next_word(self.text.as_bytes(), &mut bp) {
+                    Some(seg) => {
+                        self.byte_pos = bp;
+                        seg
+                    }
+                    None => {
+                        self.byte_pos = bp;
+                        return None;
+                    }
                 }
-                None => word.into_bytes(),
+            } else {
+                if self.seg_idx >= self.segments.len() {
+                    return None;
+                }
+                let seg = self.segments[self.seg_idx];
+                self.seg_idx += 1;
+                seg
             };
-            self.token = Token {
-                term,
-                position: self.position,
-                start: start as u32,
-                end: end as u32,
-                inc: 1,
-            };
+            let seg = &self.text[start..end];
+            // P7：ASCII 段直接小写写入复用缓冲（免 process_term 的 String 分配 +
+            // Token 每次新建 Vec 的分配）；Unicode 段保持原处理。
+            let term_slot = &mut self.token.term;
+            term_slot.clear();
+            if seg.is_ascii() {
+                match self.opts.case {
+                    CaseConvert::Lower => {
+                        term_slot.reserve(seg.len());
+                        for &b in seg.as_bytes() {
+                            term_slot.push(b.to_ascii_lowercase());
+                        }
+                    }
+                    CaseConvert::Upper => {
+                        term_slot.reserve(seg.len());
+                        for &b in seg.as_bytes() {
+                            term_slot.push(b.to_ascii_uppercase());
+                        }
+                    }
+                    CaseConvert::None => term_slot.extend_from_slice(seg.as_bytes()),
+                }
+                if !self.stopwords.is_empty() && self.stopwords.contains(term_slot.as_slice()) {
+                    continue;
+                }
+            } else {
+                let Some(word) = Self::process_term(&self.opts, &self.stopwords, seg) else {
+                    continue;
+                };
+                term_slot.extend_from_slice(word.as_bytes());
+            }
+            if let Some(stemmer) = &self.stemmer {
+                let s = std::str::from_utf8(term_slot).unwrap_or("");
+                self.word_buf.clear();
+                self.word_buf.push_str(&stemmer.stem(s));
+                term_slot.clear();
+                term_slot.extend_from_slice(self.word_buf.as_bytes());
+            }
+            self.token.position = self.position;
+            self.token.start = start as u32;
+            self.token.end = end as u32;
+            self.token.inc = 1;
             self.position += 1;
             return Some(&self.token);
         }
-        None
     }
 }
 
@@ -248,6 +392,76 @@ mod tests {
 
     fn base() -> StandardOptions {
         StandardOptions::default()
+    }
+
+    /// P7：ASCII 快路径与 Unicode 分段路径逐 token 等价（含随机模糊测试）。
+    #[test]
+    fn test_ascii_fast_path_matches_unicode_segmentation() {
+        use unicode_segmentation::UnicodeSegmentation;
+
+        fn slow_tokens(s: &str) -> Vec<(String, u32, u32, u32)> {
+            let mut st = StandardStream::new(base());
+            st.reset(s.as_bytes());
+            st.ascii_mode = false;
+            st.segments.clear();
+            let base_ptr = st.text.as_ptr() as usize;
+            let segs: Vec<(usize, usize)> = st
+                .text
+                .split_word_bounds()
+                .filter(|seg| seg.chars().any(char::is_alphanumeric))
+                .map(|seg| {
+                    let start = seg.as_ptr() as usize - base_ptr;
+                    (start, start + seg.len())
+                })
+                .collect();
+            st.segments = segs;
+            st.seg_idx = 0;
+            std::iter::from_fn(|| st.next().cloned())
+                .map(|t| {
+                    (
+                        String::from_utf8(t.term).unwrap(),
+                        t.position,
+                        t.start,
+                        t.end,
+                    )
+                })
+                .collect()
+        }
+
+        let cases = [
+            "Hello, world! 12.34...done",
+            "don't can't it's",
+            "snake_case_name a_ _b ___",
+            "1,000 1;2 1:2 a:b a,b a.b a.1 1.a a'b 1'2",
+            "a.b.c a..b a.'b",
+            "foo-bar/baz+qux=1",
+            "UPPER lower MiXeD 123abc abc123 _1a1_",
+            "   multiple   spaces\tand\ttabs\nnewline\r\ncrlf ",
+            "a\u{0}b",
+            "abc_def.ghi,jkl;mno:pqr",
+        ];
+        for s in cases {
+            assert_eq!(tokens(base(), s), slow_tokens(s), "mismatch on {s:?}");
+        }
+        // 确定性伪随机 ASCII 串（含所有特殊 mid/分隔字符）模糊对拍
+        const ALPHA: &[u8] =
+            b"abzAZ09.'_:,; -/+!()\t\n\r";
+        let mut state: u64 = 0x9e3779b97f4a7c15;
+        let mut next_rand = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..3000 {
+            let len = (next_rand() % 24) as usize;
+            let mut s = String::new();
+            for _ in 0..len {
+                let b = ALPHA[(next_rand() % ALPHA.len() as u64) as usize];
+                s.push(b as char);
+            }
+            assert_eq!(tokens(base(), &s), slow_tokens(&s), "mismatch on {s:?}");
+        }
     }
 
     #[test]

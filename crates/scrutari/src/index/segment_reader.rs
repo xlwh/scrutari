@@ -7,6 +7,51 @@ use fst::IntoStreamer;
 /// fst::map::Stream → std Iterator 适配器（key 拷贝为 owned）。
 struct FstStreamAdapter<'m>(fst::map::Stream<'m, fst::automaton::AlwaysMatch>);
 
+/// 跳过 4 字节 field_id 前缀后再把字节喂给查询自动机（fst 流式求交用）。
+struct FieldPrefixedAutomaton<'a, A: fst::Automaton> {
+    prefix: &'a [u8],
+    aut: &'a A,
+}
+
+impl<A: fst::Automaton> fst::Automaton for FieldPrefixedAutomaton<'_, A>
+where
+    A::State: Clone,
+{
+    type State = Option<(usize, A::State)>;
+
+    fn start(&self) -> Self::State {
+        Some((0, fst::Automaton::start(self.aut)))
+    }
+
+    fn is_match(&self, st: &Self::State) -> bool {
+        match st {
+            Some((i, s)) => *i == self.prefix.len() && fst::Automaton::is_match(self.aut, s),
+            None => false,
+        }
+    }
+
+    fn can_match(&self, st: &Self::State) -> bool {
+        match st {
+            Some((i, _)) if *i < self.prefix.len() => true,
+            Some((_, s)) => fst::Automaton::can_match(self.aut, s),
+            None => false,
+        }
+    }
+
+    fn accept(&self, st: &Self::State, byte: u8) -> Self::State {
+        let (i, s) = st.as_ref()?;
+        if *i < self.prefix.len() {
+            if self.prefix[*i] == byte {
+                Some((*i + 1, s.clone()))
+            } else {
+                None
+            }
+        } else {
+            Some((*i, fst::Automaton::accept(self.aut, s, byte)))
+        }
+    }
+}
+
 impl<'m> Iterator for FstStreamAdapter<'m> {
     type Item = (Vec<u8>, u64);
 
@@ -22,6 +67,58 @@ use crate::formats::stored::{StoredDoc, StoredFieldsReader};
 use crate::formats::terms::{TermEntry, TermMeta, TermsReader};
 use crate::formats::FileKind;
 use std::path::Path;
+use std::sync::Arc;
+
+/// P13：term 块缓存容量（块解码后条目；每 reader 固定上限）。
+const TERM_BLOCK_CACHE_CAP: usize = 48;
+
+/// P13：解码后的 term 块（SegmentReader 内共享缓存条目，Arc 只读复用）。
+#[derive(Debug)]
+pub struct TermBlockView {
+    /// 块所属字段 id。
+    pub field_id: u32,
+    /// 块内全部 term（升序）。
+    pub entries: Vec<TermEntry>,
+}
+
+/// P13：term 块级 LRU 缓存（每 reader 一份，跨查询复用）。
+///
+/// FsDirectory 下每次 `term_info` 都要 pread 整个 .trm 块 + 解码分配
+/// Vec<TermEntry>（or4 一次查询 4 词 × 5 段 = 20 次块读）；同一 reader 的
+/// 重复查询（or/term 高频路径）几乎全部命中缓存。
+#[derive(Debug)]
+struct TermBlockLru {
+    cap: usize,
+    /// 最近使用在前。
+    entries: Vec<(usize, Arc<TermBlockView>)>,
+}
+
+impl TermBlockLru {
+    fn new(cap: usize) -> Self {
+        TermBlockLru {
+            cap: cap.max(1),
+            entries: Vec::new(),
+        }
+    }
+
+    /// P14：只读命中查找（不动 LRU 顺序 → 读锁即可并发）。
+    fn peek(&self, block_idx: usize) -> Option<Arc<TermBlockView>> {
+        self.entries
+            .iter()
+            .find(|(i, _)| *i == block_idx)
+            .map(|(_, v)| v.clone())
+    }
+
+    fn insert(&mut self, block_idx: usize, view: Arc<TermBlockView>) {
+        if let Some(pos) = self.entries.iter().position(|(i, _)| *i == block_idx) {
+            self.entries.remove(pos);
+        }
+        if self.entries.len() >= self.cap {
+            self.entries.pop();
+        }
+        self.entries.insert(0, (block_idx, view));
+    }
+}
 
 /// 段只读视图。
 #[derive(Debug)]
@@ -30,6 +127,9 @@ pub struct SegmentReader {
     meta: SegmentMeta,
     fst: fst::Map<Vec<u8>>,
     terms: TermsReader,
+    /// P13：解码 term 块 LRU（跨查询复用；读路径共享）。
+    /// P14：RwLock 读多写少——命中路径只持读锁，多线程并发查询无互斥竞争。
+    terms_cache: parking_lot::RwLock<TermBlockLru>,
     docs_slice: FileSlice,
     pos_slice: Option<FileSlice>,
     pay_slice: Option<FileSlice>,
@@ -163,6 +263,7 @@ impl SegmentReader {
             meta,
             fst,
             terms,
+            terms_cache: parking_lot::RwLock::new(TermBlockLru::new(TERM_BLOCK_CACHE_CAP)),
             docs_slice,
             pos_slice,
             pay_slice,
@@ -218,8 +319,13 @@ impl SegmentReader {
         let Some(block_idx) = self.fst.get(&key) else {
             return Ok(None);
         };
-        let (_, entries) = self.terms.block(block_idx as usize)?;
-        Ok(entries.into_iter().find(|e| e.term == term).map(|e| e.meta))
+        // P13：走块级 LRU 缓存（跨查询复用；不再每次 pread + 解码分配）
+        let blk = self.terms_block(block_idx as usize)?;
+        Ok(blk
+            .entries
+            .iter()
+            .find(|e| e.term == term)
+            .map(|e| e.meta))
     }
 
     /// seek 到首个 ≥ target 的 term。
@@ -235,41 +341,85 @@ impl SegmentReader {
             return Ok(None);
         }
         let term = k[4..].to_vec();
-        let (_, entries) = self.terms.block(block_idx as usize)?;
-        Ok(entries.into_iter().find(|e| e.term == term))
+        let blk = self.terms_block(block_idx as usize)?;
+        Ok(blk
+            .entries
+            .iter()
+            .find(|e| e.term == term)
+            .cloned())
     }
 
     /// 收集字段中所有匹配自动机的 term（M4b 多词查询：prefix/wildcard/fuzzy/range）。
+    ///
+    /// P2 原型：fst 流式求交（跳过 4 字节 field_id 前缀后交给查询自动机），
+    /// 不匹配子树直接剪枝，避免线性扫描字段内全部 term。
     pub fn terms_matching<A: fst::Automaton>(
         &self,
         field_id: u32,
         aut: &A,
-    ) -> Result<Vec<TermEntry>> {
+    ) -> Result<Vec<TermEntry>>
+    where
+        A::State: Clone,
+    {
         use fst::{IntoStreamer, Streamer};
-        let prefix = field_id.to_be_bytes().to_vec();
-        // 实现：range ge(field 前缀) + 逐 term 自动机走查
-        //（M4c 优化：fst search 与前缀自动机并交，直接跳过不匹配子树）
+        let prefix = field_id.to_be_bytes();
+        let wrapped = FieldPrefixedAutomaton {
+            prefix: &prefix,
+            aut,
+        };
         let mut out = Vec::new();
-        let mut stream = self.fst.range().ge(prefix.clone()).into_stream();
+        let mut stream = self.fst.search(wrapped).into_stream();
         while let Some((key, block_idx)) = stream.next() {
-            if !key.starts_with(&prefix) {
-                break;
-            }
             let term = &key[prefix.len()..];
-            let mut st = aut.start();
-            let mut ok = true;
-            for &b in term {
-                st = aut.accept(&st, b);
-                if !aut.can_match(&st) {
-                    ok = false;
-                    break;
+            let blk = self.terms_block(block_idx as usize)?;
+            if let Some(e) = blk.entries.iter().find(|e| e.term.as_slice() == term) {
+                out.push(e.clone());
+            }
+        }
+        Ok(out)
+    }
+
+    /// P5：仅返回匹配 term 的 meta（零 term 克隆分配 + 同块缓存游标复用）。
+    ///
+    /// FST 输出 key 全局升序；同块内 term 升序 → 块内游标单调前移。
+    pub fn terms_matching_metas<A: fst::Automaton>(
+        &self,
+        field_id: u32,
+        aut: &A,
+    ) -> Result<Vec<TermMeta>>
+    where
+        A::State: Clone,
+    {
+        use fst::{IntoStreamer, Streamer};
+        let prefix = field_id.to_be_bytes();
+        let wrapped = FieldPrefixedAutomaton {
+            prefix: &prefix,
+            aut,
+        };
+        let mut out = Vec::new();
+        let mut cached_idx: Option<usize> = None;
+        let mut cached: Option<Arc<TermBlockView>> = None;
+        let mut cursor = 0usize;
+        let mut stream = self.fst.search(wrapped).into_stream();
+        while let Some((key, block_idx)) = stream.next() {
+            let term = &key[prefix.len()..];
+            let bidx = block_idx as usize;
+            if cached_idx != Some(bidx) {
+                let blk = self.terms_block(bidx)?;
+                cursor = blk
+                    .entries
+                    .partition_point(|e| e.term.as_slice() < term);
+                cached = Some(blk);
+                cached_idx = Some(bidx);
+            } else {
+                let list = &cached.as_ref().expect("cached block").entries;
+                while cursor < list.len() && list[cursor].term.as_slice() < term {
+                    cursor += 1;
                 }
             }
-            if ok && aut.is_match(&st) {
-                let (_, entries) = self.terms.block(block_idx as usize)?;
-                if let Some(e) = entries.into_iter().find(|e| e.term == term) {
-                    out.push(e);
-                }
+            let list = &cached.as_ref().expect("cached block").entries;
+            if cursor < list.len() && list[cursor].term == term {
+                out.push(list[cursor].meta);
             }
         }
         Ok(out)
@@ -283,7 +433,9 @@ impl SegmentReader {
             reader: self,
             prefix,
             stream,
-            pending: std::collections::VecDeque::new(),
+            cache_block: usize::MAX,
+            cache: Vec::new(),
+            cache_pos: 0,
             done: false,
         })
     }
@@ -411,9 +563,26 @@ impl SegmentReader {
         self.fst.range().ge(prefix)
     }
 
-    /// 读取 term 块（多词/range 查询用）。
-    pub fn terms_block(&self, block_idx: usize) -> Result<(u32, Vec<TermEntry>)> {
-        self.terms.block(block_idx)
+    /// P13：读取 term 块（reader 内 LRU 缓存；锁不跨 pread/解码，命中零 IO
+    /// 零分配）。P14：命中只持读锁（并发查询可共享）。
+    pub fn terms_block(&self, block_idx: usize) -> Result<Arc<TermBlockView>> {
+        if let Some(v) = self.terms_cache.read().peek(block_idx) {
+            return Ok(v);
+        }
+        let (field_id, entries) = self.terms.block(block_idx)?;
+        let view = Arc::new(TermBlockView { field_id, entries });
+        self.terms_cache.write().insert(block_idx, view.clone());
+        Ok(view)
+    }
+
+    /// P6：读取 term 块原始字节到复用缓冲（零分配）。
+    pub fn terms_read_block(&self, block_idx: usize, buf: &mut Vec<u8>) -> Result<()> {
+        self.terms.read_block_bytes(block_idx, buf)
+    }
+
+    /// P6：term 块总数。
+    pub fn terms_num_blocks(&self) -> usize {
+        self.terms.num_blocks()
     }
 
     /// 底层目录（index 层做 cleaner / 迁移用）。
@@ -429,7 +598,7 @@ impl SegmentReader {
 /// 量级的扫描段收益）。
 #[derive(Debug, Default)]
 pub struct TermsBlockCache {
-    last: Option<(usize, Vec<TermEntry>)>,
+    last: Option<(usize, Arc<TermBlockView>, usize)>,
 }
 
 impl TermsBlockCache {
@@ -445,15 +614,42 @@ impl TermsBlockCache {
         block_idx: usize,
         term: &[u8],
     ) -> Result<Option<TermEntry>> {
-        if let Some((idx, list)) = &self.last {
-            if *idx == block_idx {
-                return Ok(list.iter().find(|e| e.term == term).cloned());
-            }
+        if self.last.as_ref().map(|(i, _, _)| *i) != Some(block_idx) {
+            let blk = seg.terms_block(block_idx)?;
+            self.last = Some((block_idx, blk, 0));
         }
-        let (_, list) = seg.terms_block(block_idx)?;
-        let found = list.iter().find(|e| e.term == term).cloned();
-        self.last = Some((block_idx, list));
-        Ok(found)
+        let (_, blk, _) = self.last.as_ref().expect("cache filled");
+        Ok(blk
+            .entries
+            .iter()
+            .find(|e| e.term.as_slice() == term)
+            .cloned())
+    }
+
+    /// P3 原型：返回 `TermMeta` 拷贝（零分配），块内用顺序游标（FST 流按 key
+    /// 升序访问，同块内 term 单调递增 → 游标只需向前扫）。
+    pub fn find_meta(
+        &mut self,
+        seg: &SegmentReader,
+        block_idx: usize,
+        term: &[u8],
+    ) -> Result<Option<TermMeta>> {
+        if self.last.as_ref().map(|(i, _, _)| *i) != Some(block_idx) {
+            let blk = seg.terms_block(block_idx)?;
+            self.last = Some((block_idx, blk, 0));
+        }
+        let (_, blk, cur) = self.last.as_mut().expect("cache filled");
+        let list = &blk.entries;
+        let mut i = *cur;
+        while i < list.len() && list[i].term.as_slice() < term {
+            i += 1;
+        }
+        *cur = i;
+        Ok(if i < list.len() && list[i].term == term {
+            Some(list[i].meta)
+        } else {
+            None
+        })
     }
 }
 
@@ -462,15 +658,19 @@ pub struct TermIter<'r> {
     reader: &'r SegmentReader,
     prefix: Vec<u8>,
     stream: FstStreamAdapter<'r>,
-    /// 当前块剩余 entries。
-    pending: std::collections::VecDeque<TermEntry>,
+    /// P10：当前块缓存（同块后续 FST key 按游标顺序取）。原实现每 key 都
+    /// 整块解码 `terms.block`（pk/num/price 百万级 term → 海量重复解码+分配）。
+    cache_block: usize,
+    cache: Vec<TermEntry>,
+    cache_pos: usize,
     done: bool,
 }
 
 impl std::fmt::Debug for TermIter<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TermIter")
-            .field("pending", &self.pending.len())
+            .field("cache_block", &self.cache_block)
+            .field("cache_pos", &self.cache_pos)
             .field("done", &self.done)
             .finish()
     }
@@ -480,9 +680,6 @@ impl TermIter<'_> {
     /// 下一个 term。
     pub fn next_entry(&mut self) -> Result<Option<TermEntry>> {
         loop {
-            if let Some(e) = self.pending.pop_front() {
-                return Ok(Some(e));
-            }
             if self.done {
                 return Ok(None);
             }
@@ -494,12 +691,27 @@ impl TermIter<'_> {
                 self.done = true;
                 return Ok(None);
             }
-            // 只保留与当前 fst key 匹配的 entry（同块其他 key 由后续 stream 项各自触发）
-            let term = key[self.prefix.len()..].to_vec();
-            let (_, entries) = self.reader.terms.block(block_idx as usize)?;
-            if let Some(e) = entries.into_iter().find(|e| e.term == term) {
-                self.pending.push_back(e);
+            let term = &key[self.prefix.len()..];
+            let bidx = block_idx as usize;
+            if bidx != self.cache_block {
+                let (_, entries) = self.reader.terms.block(bidx)?;
+                self.cache = entries;
+                self.cache_block = bidx;
+                self.cache_pos = 0;
             }
+            // FST key 序 == 块内 term 序：命中游标直接返回（避免块内线性查找）
+            if let Some(e) = self.cache.get(self.cache_pos) {
+                if e.term.as_slice() == term {
+                    self.cache_pos += 1;
+                    return Ok(Some(e.clone()));
+                }
+            }
+            // 回退：块内查找（防御 FST 与块内容不一致的非顺序场景）
+            if let Some(pos) = self.cache.iter().position(|e| e.term.as_slice() == term) {
+                self.cache_pos = pos + 1;
+                return Ok(Some(self.cache[pos].clone()));
+            }
+            // 未命中：跳过该 key（与旧语义一致）
         }
     }
 }

@@ -96,6 +96,7 @@ fn test_e2e_write_search_update_delete_merge_snapshot() {
         IndexOptions {
             segment_docs_max: 3,
             verify_checksums: false,
+            auto_merge: None,
         },
     )
     .unwrap();

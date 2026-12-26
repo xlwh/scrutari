@@ -228,6 +228,21 @@ impl FastFieldWriter {
     }
 }
 
+/// P11：`get()` 的块/尾块缓存（最近两块原始字节 + 尾块解析值）。
+///
+/// 原实现每次 get 分配三个 Vec（block bytes + 2×4KB lo/hi）+ 整块解 1024
+/// 值 + read_at；缓存原始块字节后命中时零 IO，且只解目标 128 值 chunk
+/// （BitPacker4x 以 128 为独立解压单元 → 解压量 1/8）。尾块 varint 一次
+/// 解析全缓存（原每个尾 doc 重读+从头解析）。
+#[derive(Debug)]
+struct FfGetCache {
+    /// 最近读取块原始字节：[(block_idx, bytes); 2]，`cur` 指向最新。
+    blocks: [(usize, Vec<u8>); 2],
+    cur: usize,
+    /// 尾块解析值（懒加载）。
+    tail: Option<Vec<u64>>,
+}
+
 /// fastfield 只读列。
 #[derive(Debug)]
 pub struct FastFieldReader {
@@ -240,12 +255,17 @@ pub struct FastFieldReader {
     blocks_start: u64,
     tail_start: u64,
     tail_count: u32,
+    /// 文件 body 末尾（尾块 varint 区结束；一次读入避免逐字节 read_at）。
+    tail_end: u64,
+    /// P11：get() 热块/尾块缓存（P14：读写锁读多写少——命中路径只持读锁，
+    /// 多线程并发 doc_value 无写锁竞争；写锁只在首读块/尾块时短暂持有）。
+    cache: std::sync::RwLock<FfGetCache>,
 }
 
 impl FastFieldReader {
     /// 打开列（slice = 完整文件，内部校验头尾与 crc）。
     pub fn open(slice: FileSlice, verify: bool) -> Result<Self> {
-        let (body_start, _body_end) = validate_file(&slice, FileKind::Fastfield, verify)?;
+        let (body_start, body_end) = validate_file(&slice, FileKind::Fastfield, verify)?;
         let mut head = [0u8; 9];
         slice.read_at(body_start, &mut head)?;
         let ff_type = FFType::from_u8(head[0])
@@ -274,7 +294,24 @@ impl FastFieldReader {
             blocks_start,
             tail_start,
             tail_count,
+            tail_end: body_end,
+            cache: std::sync::RwLock::new(FfGetCache {
+                blocks: [(usize::MAX, Vec::new()), (usize::MAX, Vec::new())],
+                cur: 0,
+                tail: None,
+            }),
         })
+    }
+
+    /// 尾块原始 varint 字节（一次读入）。
+    fn read_tail_raw(&self) -> Result<Vec<u8>> {
+        let start = self.tail_start + 4;
+        if self.tail_end <= start {
+            return Ok(Vec::new());
+        }
+        let mut buf = vec![0u8; (self.tail_end - start) as usize];
+        self.slice.read_at(start, &mut buf)?;
+        Ok(buf)
     }
 
     /// 列类型。
@@ -312,7 +349,49 @@ impl FastFieldReader {
         Ok(buf)
     }
 
+    /// P11：从块原始字节中只解目标值所在的 128 值 chunk，取内部 u64 表示。
+    ///
+    /// 块布局：u32 族 `[bits][8×chunk]`；u64 族 `lo 块 || hi 块`（各自带 bits）。
+    /// BitPacker4x 的 chunk 为独立解压单元 → 只需读目标 chunk 的字节。
+    fn raw_at_from_block(&self, block_bytes: &[u8], in_block: usize) -> Result<u64> {
+        let chunk = in_block / BP_CHUNK;
+        let idx = in_block % BP_CHUNK;
+        let packer = BitPacker4x::new();
+        let unpack_chunk = |stream: &[u8], bits: u8| -> Result<u32> {
+            if bits == 0 {
+                return Ok(0);
+            }
+            let per = (bits as usize * FF_BLOCK / 8) / (FF_BLOCK / BP_CHUNK);
+            let off = 1 + chunk * per;
+            let packed = stream
+                .get(off..off + per)
+                .ok_or_else(|| ScrutariError::corrupted_msg("ff chunk truncated"))?;
+            let mut vals = [0u32; BP_CHUNK];
+            packer.decompress(packed, &mut vals, bits);
+            Ok(vals[idx])
+        };
+        let bits_lo = *block_bytes
+            .first()
+            .ok_or_else(|| ScrutariError::corrupted_msg("ff block truncated"))?;
+        let lo = unpack_chunk(block_bytes, bits_lo)?;
+        if self.ff_type.is_u64_family() {
+            let lo_len = 1 + bits_lo as usize * FF_BLOCK / 8;
+            let hi_stream = block_bytes
+                .get(lo_len..)
+                .ok_or_else(|| ScrutariError::corrupted_msg("ff hi stream truncated"))?;
+            let bits_hi = *hi_stream
+                .first()
+                .ok_or_else(|| ScrutariError::corrupted_msg("ff hi block truncated"))?;
+            let hi = unpack_chunk(hi_stream, bits_hi)?;
+            Ok(((hi as u64) << 32) | lo as u64)
+        } else {
+            Ok(lo as u64)
+        }
+    }
+
     /// 读取 doc 的值（越界 = 零值，稠密语义）。
+    ///
+    /// P11：块字节 2 槽缓存（命中零 IO）+ 只解 128 值 chunk + 尾块解析值缓存。
     pub fn get(&self, doc: u32) -> Result<FFValue> {
         if doc >= self.doc_count {
             return Ok(self.ff_type.zero());
@@ -321,35 +400,83 @@ impl FastFieldReader {
         let n_full = self.n_blocks as usize;
         if d < n_full * FF_BLOCK {
             let b = d / FF_BLOCK;
-            let mut lo = vec![0u32; FF_BLOCK];
-            let mut hi = vec![0u32; FF_BLOCK];
-            self.decode_block(b, &mut lo, &mut hi)?;
             let i = d % FF_BLOCK;
-            let raw = if self.ff_type.is_u64_family() {
-                ((hi[i] as u64) << 32) | lo[i] as u64
-            } else {
-                lo[i] as u64
-            };
-            Ok(self.decode_raw(raw))
-        } else {
-            // 尾块 varint 顺序解码（逐字节 LEB128，避免越过文件尾）
-            let idx = d - n_full * FF_BLOCK;
-            let mut at = self.tail_start + 4;
-            let mut raw = 0u64;
-            for _ in 0..=idx {
-                raw = 0;
-                let mut shift = 0u32;
-                loop {
-                    let mut b = [0u8; 1];
-                    self.slice.read_at(at, &mut b)?;
-                    at += 1;
-                    raw |= ((b[0] & 0x7F) as u64) << shift;
-                    if b[0] & 0x80 == 0 {
-                        break;
+            // P14 快路径：读锁命中（多线程并发读无写锁竞争；不更新 LRU 顺序）
+            {
+                let cache = self.cache.read().unwrap_or_else(|p| p.into_inner());
+                for slot in 0..2 {
+                    if cache.blocks[slot].0 == b {
+                        let raw = self.raw_at_from_block(&cache.blocks[slot].1, i)?;
+                        drop(cache);
+                        return Ok(self.decode_raw(raw));
                     }
-                    shift += 7;
                 }
             }
+            // miss：写锁加载（double-check，避免并发重复解码覆盖）
+            let mut cache = self.cache.write().unwrap_or_else(|p| p.into_inner());
+            let slot = if cache.blocks[cache.cur].0 == b {
+                cache.cur
+            } else if cache.blocks[1 - cache.cur].0 == b {
+                cache.cur = 1 - cache.cur;
+                cache.cur
+            } else {
+                let start = self.blocks_start + self.offsets[b];
+                let end = self.blocks_start + self.offsets[b + 1];
+                let len = (end - start) as usize;
+                let slot = 1 - cache.cur;
+                let buf = &mut cache.blocks[slot].1;
+                buf.clear();
+                buf.resize(len, 0);
+                self.slice.read_at(start, buf)?;
+                cache.blocks[slot].0 = b;
+                cache.cur = slot;
+                slot
+            };
+            let raw = self.raw_at_from_block(&cache.blocks[slot].1, i)?;
+            drop(cache);
+            Ok(self.decode_raw(raw))
+        } else {
+            // 尾块 varint：首次 get 解析全部尾值并缓存
+            let idx = d - n_full * FF_BLOCK;
+            let raw = {
+                let cache = self.cache.read().unwrap_or_else(|p| p.into_inner());
+                cache.tail.as_ref().and_then(|v| v.get(idx).copied())
+            };
+            let raw = match raw {
+                Some(v) => v,
+                None => {
+                    let mut cache = self.cache.write().unwrap_or_else(|p| p.into_inner());
+                    if cache.tail.is_none() {
+                        let buf = self.read_tail_raw()?;
+                        let mut vals = Vec::with_capacity(self.tail_count as usize);
+                        let mut at = 0usize;
+                        for _ in 0..self.tail_count {
+                            let mut raw = 0u64;
+                            let mut shift = 0u32;
+                            loop {
+                                let b = *buf.get(at).ok_or_else(|| {
+                                    ScrutariError::corrupted_msg("ff tail truncated")
+                                })?;
+                                at += 1;
+                                raw |= ((b & 0x7F) as u64) << shift;
+                                if b & 0x80 == 0 {
+                                    break;
+                                }
+                                shift += 7;
+                            }
+                            vals.push(raw);
+                        }
+                        cache.tail = Some(vals);
+                    }
+                    let raw = *cache
+                        .tail
+                        .as_ref()
+                        .and_then(|v| v.get(idx))
+                        .ok_or_else(|| ScrutariError::corrupted_msg("ff tail truncated"))?;
+                    drop(cache);
+                    raw
+                }
+            };
             Ok(self.decode_raw(raw))
         }
     }
@@ -383,18 +510,20 @@ impl FastFieldReader {
             }
             Ok(FF_BLOCK)
         } else if block == n_blocks && self.tail_count > 0 {
-            // 尾块：tail_start + 4 起连续 varint（逐字节 LEB128）
-            let mut at = self.tail_start + 4;
+            // 尾块：一次读入 tail 区后按 varint 解析
+            let buf = self.read_tail_raw()?;
+            let mut at = 0usize;
             let mut count = 0usize;
             while count < self.tail_count as usize && count < FF_BLOCK {
                 let mut raw = 0u64;
                 let mut shift = 0u32;
                 loop {
-                    let mut b = [0u8; 1];
-                    self.slice.read_at(at, &mut b)?;
+                    let b = *buf
+                        .get(at)
+                        .ok_or_else(|| ScrutariError::corrupted_msg("ff tail truncated"))?;
                     at += 1;
-                    raw |= ((b[0] & 0x7F) as u64) << shift;
-                    if b[0] & 0x80 == 0 {
+                    raw |= ((b & 0x7F) as u64) << shift;
+                    if b & 0x80 == 0 {
                         break;
                     }
                     shift += 7;
@@ -427,17 +556,18 @@ pub fn iter_values(r: &FastFieldReader) -> Result<Vec<FFValue>> {
         }
     }
     if r.tail_count > 0 {
-        let mut at = r.tail_start + 4;
+        let buf = r.read_tail_raw()?;
+        let mut at = 0usize;
         for _ in 0..r.tail_count {
-            // 逐字节 LEB128（文件尾安全）
             let mut raw = 0u64;
             let mut shift = 0u32;
             loop {
-                let mut b = [0u8; 1];
-                r.slice.read_at(at, &mut b)?;
+                let b = *buf
+                    .get(at)
+                    .ok_or_else(|| ScrutariError::corrupted_msg("ff tail truncated"))?;
                 at += 1;
-                raw |= ((b[0] & 0x7F) as u64) << shift;
-                if b[0] & 0x80 == 0 {
+                raw |= ((b & 0x7F) as u64) << shift;
+                if b & 0x80 == 0 {
                     break;
                 }
                 shift += 7;
