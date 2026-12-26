@@ -314,6 +314,7 @@ fn mode_search(index: &EasyIndex, ds: &str) {
     let warmup: usize = env_or("COMPARE_WARMUP", "10").parse().expect("warmup");
     let iters: usize = env_or("COMPARE_ITERS", "100").parse().expect("iters");
     let topk: usize = env_or("COMPARE_TOPK", "10").parse().expect("topk");
+    let use_wand = env_or("COMPARE_WAND", "0") == "1";
     let only = env_or("COMPARE_ONLY", "");
     for c in cases(ds) {
         if !case_selected(c.name, &only) {
@@ -326,7 +327,7 @@ fn mode_search(index: &EasyIndex, ds: &str) {
                     &SearchOptions {
                         top_k: topk,
                         scorer: ScorerKind::Bm25,
-                        use_wand: false,
+                        use_wand,
                     },
                 )
                 .expect("search");

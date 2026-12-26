@@ -15,6 +15,8 @@ mod dump_corpus;
 mod e2e_bench;
 #[cfg(test)]
 mod metrics;
+#[cfg(test)]
+mod system_bench;
 
 #[cfg(test)]
 mod codec_bench {

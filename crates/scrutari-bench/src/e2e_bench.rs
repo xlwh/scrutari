@@ -15,6 +15,25 @@ const N: usize = 100_000;
 const COMMIT_EVERY: usize = 20_000;
 const TOP_K: usize = 10;
 
+fn env_usize(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+fn bench_n() -> usize {
+    env_usize("BENCH_N", N)
+}
+
+fn bench_commit_every() -> usize {
+    env_usize("BENCH_COMMIT_EVERY", COMMIT_EVERY)
+}
+
+fn write_only() -> bool {
+    std::env::var("BENCH_WRITE_ONLY").is_ok()
+}
+
 fn en_schema() -> scrutari_easy::Schema {
     SchemaBuilder::new()
         .keyword("pk")
@@ -56,11 +75,12 @@ fn build_index(
     n: usize,
     mk_doc: impl Fn(usize) -> Document,
 ) -> (EasyIndex, f64, u64, i64) {
+    let commit_every = bench_commit_every();
     let index = EasyIndex::open(
         Box::new(scrutari::directory::FsDirectory::new(tmp.join("idx")).expect("fs dir")),
         schema,
         IndexOptions {
-            segment_docs_max: COMMIT_EVERY,
+            segment_docs_max: commit_every,
             verify_checksums: false,
         },
     )
@@ -69,7 +89,7 @@ fn build_index(
     let t0 = std::time::Instant::now();
     let mut i = 0usize;
     while i < n {
-        let end = (i + COMMIT_EVERY).min(n);
+        let end = (i + commit_every).min(n);
         let mut w = index.writer();
         for j in i..end {
             w.add_document(&mk_doc(j)).expect("add doc");
@@ -91,6 +111,11 @@ fn opts(wand: bool) -> SearchOptions {
 }
 
 fn report_query(name: &str, s: &scrutari_easy::EasyReader, q: &Query, wand: bool, iters: usize) {
+    if let Ok(f) = std::env::var("BENCH_ONLY") {
+        if !name.contains(&f) {
+            return;
+        }
+    }
     let st = measure_iters(10, iters, || {
         let hits = s.search(q, &opts(wand)).expect("search");
         std::hint::black_box(hits.len());
@@ -108,10 +133,12 @@ fn report_query(name: &str, s: &scrutari_easy::EasyReader, q: &Query, wand: bool
 #[test]
 #[ignore = "release bench: cargo test --release -p scrutari-bench -- --ignored --nocapture"]
 fn bench_en_100k() {
+    let n = bench_n();
+    let commit_every = bench_commit_every();
     let tmp = tempfile::tempdir().expect("tmpdir");
-    let docs = load_or_gen_en(N, 20261210);
+    let docs = load_or_gen_en(n, 20261210);
 
-    let (index, secs, bytes, peak) = build_index(tmp.path(), en_schema(), N, |i| {
+    let (index, secs, bytes, peak) = build_index(tmp.path(), en_schema(), n, |i| {
         let d = &docs[i];
         Document::new()
             .text("pk", d.pk.clone())
@@ -123,21 +150,24 @@ fn bench_en_100k() {
             .text("cat", d.cat)
     });
     println!(
-        "[en-100k] write: {N} docs in {secs:.3}s → {:.0} docs/s ({COMMIT_EVERY}-doc commits)",
-        N as f64 / secs
+        "[en-{n}] write: {n} docs in {secs:.3}s → {:.0} docs/s ({commit_every}-doc commits)",
+        n as f64 / secs
     );
     println!(
-        "[en-100k] storage: {} MB ({:.0} bytes/doc)",
+        "[en-{n}] storage: {} MB ({:.0} bytes/doc)",
         bytes / 1_048_576,
-        bytes as f64 / N as f64
+        bytes as f64 / n as f64
     );
     println!(
-        "[en-100k] peak alloc (write phase): {:.1} MB",
+        "[en-{n}] peak alloc (write phase): {:.1} MB",
         peak as f64 / 1_048_576.0
     );
+    if write_only() {
+        return;
+    }
 
     let s = index.searcher().expect("searcher");
-    assert_eq!(s.live_doc_count() as usize, N);
+    assert_eq!(s.live_doc_count() as usize, n);
 
     // 查询集（Zipf rank 定位：common=the/medium=people/rare=tundra）
     let t = |f: &str, w: &str| Query::Term {
@@ -193,6 +223,16 @@ fn bench_en_100k() {
     };
     report_query("field_exists(num)", &s, &exists, false, 100);
     report_query("term(cat:news)", &s, &t("cat", "news"), false, 100);
+    let regex_rare = Query::Regex {
+        field: "body".into(),
+        pattern: b"qu.*ck".to_vec(),
+    };
+    report_query("regex(qu.*ck)", &s, &regex_rare, false, 100);
+    let regex_common = Query::Regex {
+        field: "body".into(),
+        pattern: b"th.*".to_vec(),
+    };
+    report_query("regex(th.*)", &s, &regex_common, false, 100);
 }
 
 /// ZH jieba 基准（chinese feature）。
@@ -203,8 +243,9 @@ fn bench_zh_100k() {
     use crate::corpus::load_or_gen_zh;
     use scrutari_easy::AnalyzerKind;
 
+    let n = bench_n();
     let tmp = tempfile::tempdir().expect("tmpdir");
-    let docs = load_or_gen_zh(N, 20261211);
+    let docs = load_or_gen_zh(n, 20261211);
     let schema = SchemaBuilder::new()
         .keyword("pk")
         .unwrap()
@@ -230,7 +271,7 @@ fn bench_zh_100k() {
         .unwrap()
         .build();
 
-    let (index, secs, bytes, peak) = build_index(tmp.path(), schema, N, |i| {
+    let (index, secs, bytes, peak) = build_index(tmp.path(), schema, n, |i| {
         let d = &docs[i];
         Document::new()
             .text("pk", d.pk.clone())
@@ -240,21 +281,24 @@ fn bench_zh_100k() {
             .text("cat", d.cat)
     });
     println!(
-        "[zh-100k] write: {N} docs in {secs:.3}s → {:.0} docs/s",
-        N as f64 / secs
+        "[zh-{n}] write: {n} docs in {secs:.3}s → {:.0} docs/s",
+        n as f64 / secs
     );
     println!(
-        "[zh-100k] storage: {} MB ({:.0} bytes/doc)",
+        "[zh-{n}] storage: {} MB ({:.0} bytes/doc)",
         bytes / 1_048_576,
-        bytes as f64 / N as f64
+        bytes as f64 / n as f64
     );
     println!(
-        "[zh-100k] peak alloc (write phase): {:.1} MB",
+        "[zh-{n}] peak alloc (write phase): {:.1} MB",
         peak as f64 / 1_048_576.0
     );
+    if write_only() {
+        return;
+    }
 
     let s = index.searcher().expect("searcher");
-    assert_eq!(s.live_doc_count() as usize, N);
+    assert_eq!(s.live_doc_count() as usize, n);
     let t = |f: &str, w: &str| Query::Term {
         field: f.into(),
         term: w.as_bytes().to_vec(),
@@ -277,9 +321,10 @@ fn bench_zh_100k() {
 #[test]
 #[ignore = "release bench"]
 fn bench_numeric_100k() {
+    let n = bench_n();
     let tmp = tempfile::tempdir().expect("tmpdir");
-    let docs = load_or_gen_num(N, 20261212);
-    let (index, secs, bytes, peak) = build_index(tmp.path(), num_schema(), N, |i| {
+    let docs = load_or_gen_num(n, 20261212);
+    let (index, secs, bytes, peak) = build_index(tmp.path(), num_schema(), n, |i| {
         let d = &docs[i];
         Document::new()
             .text("pk", d.pk.clone())
@@ -289,18 +334,21 @@ fn bench_numeric_100k() {
             .text("cat", d.cat)
     });
     println!(
-        "[num-100k] write: {N} docs in {secs:.3}s → {:.0} docs/s",
-        N as f64 / secs
+        "[num-{n}] write: {n} docs in {secs:.3}s → {:.0} docs/s",
+        n as f64 / secs
     );
     println!(
-        "[num-100k] storage: {} MB ({:.0} bytes/doc)",
+        "[num-{n}] storage: {} MB ({:.0} bytes/doc)",
         bytes / 1_048_576,
-        bytes as f64 / N as f64
+        bytes as f64 / n as f64
     );
     println!(
-        "[num-100k] peak alloc (write phase): {:.1} MB",
+        "[num-{n}] peak alloc (write phase): {:.1} MB",
         peak as f64 / 1_048_576.0
     );
+    if write_only() {
+        return;
+    }
 
     let s = index.searcher().expect("searcher");
     let rng = |lo: i64, hi: i64| Query::Range {
