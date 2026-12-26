@@ -74,7 +74,15 @@ impl std::hash::Hasher for FxHasher {
 
     #[inline]
     fn finish(&self) -> u64 {
-        self.hash
+        // 收尾混洗（Murmur3 fmix64）：`write` 的逐块乘加对低位扩散不足，
+        // 短 key（如 k12345 / title-12345）低位高度聚簇，hashbrown 以低位选桶
+        // 时严重碰撞（polyvox M0 1M 写入 10s→35s）。混洗后低位充分均匀。
+        let mut x = self.hash;
+        x ^= x >> 33;
+        x = x.wrapping_mul(0xff51afd7ed558ccd);
+        x ^= x >> 33;
+        x = x.wrapping_mul(0xc4ceb9fe1a85ec53);
+        x ^ (x >> 33)
     }
 }
 
@@ -325,5 +333,29 @@ impl FieldBuf {
             None
         };
         buf.add_occurrence(doc, position, offsets);
+    }
+}
+
+#[cfg(test)]
+mod fxhash_tests {
+    use super::*;
+    use std::hash::BuildHasher;
+
+    #[test]
+    fn fxhash_low_bits_distribute_for_sequential_keys() {
+        // 回归：短数字后缀 key 低位曾严重聚簇（15 万 key 仅落入约 2.8 万桶），
+        // hashbrown 以低位选桶 → polyvox M0 1M 写入 10s 劣化到 35s。
+        let mut buckets = std::collections::HashSet::new();
+        for i in 0..50_000u32 {
+            for key in [format!("k{i}"), format!("title-{i}"), i.to_string()] {
+                let h = FxHashBuild.hash_one(key.as_bytes());
+                buckets.insert(h & 0x7ffff);
+            }
+        }
+        assert!(
+            buckets.len() > 110_000,
+            "FxHash low-bit collision: distinct buckets = {}",
+            buckets.len()
+        );
     }
 }
